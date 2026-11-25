@@ -793,17 +793,7 @@ async def vkick_room(ctx, member: discord.Member = None):
         await channel.set_permissions(member, connect=False)
         await ctx.send(f"🚫 {member.mention} вигнано з вашої кімнати!", delete_after=10)
     else:
-        await ctx.send("❌ Цього гравця немає у вашій кімнаті!", delete_after=5)
-
-
-
-# --- 🎮 МОНІТОРИНГ ОНЛАЙНУ MTA SERVER (51.75.44.12:22003) ---
-MTA_SERVER_IP = "51.75.44.12"
-MTA_SERVER_PORT = 22003
-MTA_QUERY_PORT = 22126  # Стандартний ASE порт MTA:SA (game_port + 123)
-MTA_HTTP_PORT = 22005   # Стандартний HTTP-порт MTA:SA (game_port + 2)
-mta_last_online_str = "0/100"
-
+        await ctx.send("❌ Цього гравця немає у вашій кімнаті!", delete_after=5 
 
 def _query_mta_ase_sync(host: str, query_port: int, timeout: float = 1.2):
     """Запитує статус сервера MTA:SA через протокол ASE (UDP)."""
@@ -904,37 +894,9 @@ async def get_mta_online_text() -> str:
 
 
 async def update_bot_bio_online():
-    """Оновлює статус/біо бота з поточним онлайном MTA та синхронізує Application Bio (якщо доступно)."""
-    online_str = await get_mta_online_text()
-    status_text = f"MTA: {online_str} гравців"
-    try:
-        activity = discord.Activity(type=discord.ActivityType.watching, name=status_text)
-        await bot.change_presence(status=discord.Status.online, activity=activity)
-    except Exception as e:
-        print(f"Помилка оновлення статусу бота: {e}")
-
-    # Спроба оновити опис (Bio) застосунку бота через Discord API, якщо підтримується
-    try:
-        app_info = await bot.application_info()
-        bio_text = f"ELITE RP | Онлайн MTA ({MTA_SERVER_IP}:{MTA_SERVER_PORT}): {online_str}"
-        await bot.http.request(
-            discord.http.Route("PATCH", "/applications/{application_id}", application_id=app_info.id),
-            json={"description": bio_text}
-        )
-    except Exception:
-        pass
-
+    """Оновлення онлайну MTA у фоновому режимі без відображення статусу та опису бота."""
+    await get_mta_online_text()
 # --- ФОНОВІ ЗАДАЧІ ---
-@tasks.loop(seconds=5)
-async def mta_online_24_7_loop():
-    await update_bot_bio_online()
-
-
-@mta_online_24_7_loop.before_loop
-async def before_mta_loop():
-    await bot.wait_until_ready()
-
-
 @tasks.loop(seconds=1)
 async def voice_counter_loop():
     if not data_restored:
@@ -971,7 +933,7 @@ async def activity_loop():
         top_voice = sorted(user_voice_seconds.items(), key=lambda x: x[1], reverse=True)[:5]
         voice_text = "\n".join([f"**{idx}.** <@{uid}> — **{format_voice_time(secs)}**" for idx, (uid, secs) in enumerate(top_voice, 1)])
         embed.add_field(name="🎙️ Топ за часом у войсі", value=voice_text if voice_text else "Поки немає даних", inline=False)
-        embed.set_footer(text=f"MTA ({MTA_SERVER_IP}:{MTA_SERVER_PORT}) онлайн: {mta_last_online_str} • Оновлено: {poland_time.strftime('%H:%M:%S')}")
+        embed.set_footer(text=f"Останнє оновлення: {poland_time.strftime('%H:%M:%S')}")
 
         try:
             if stats_message_id:
@@ -1039,8 +1001,6 @@ async def on_ready():
     bot.add_view(AdminReplyView())
     await setup_ticket_panel()
 
-    if not mta_online_24_7_loop.is_running():
-        mta_online_24_7_loop.start()
     if not voice_counter_loop.is_running():
         voice_counter_loop.start()
     if not activity_loop.is_running():
