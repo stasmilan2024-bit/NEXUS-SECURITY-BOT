@@ -268,6 +268,7 @@ def format_voice_time(total_seconds):
         return f"{seconds} сек."
 
 
+
 def exp_for_level(level: int) -> int:
     """Повертає мінімальний сумарний EXP для досягнення заданого рівня (1..500)."""
     if level <= 1:
@@ -795,6 +796,7 @@ async def vkick_room(ctx, member: discord.Member = None):
         await ctx.send("❌ Цього гравця немає у вашій кімнаті!", delete_after=5)
 
 
+
 # --- ФОНОВІ ЗАДАЧІ ---
 @tasks.loop(seconds=1)
 async def voice_counter_loop():
@@ -894,6 +896,7 @@ async def before_weekly_loop():
 @bot.event
 async def on_ready():
     print(f'Бот увійшов як {bot.user} і працює успішно!')
+    await bot.change_presence(activity=None)
     await restore_data_from_discord()
     bot.add_view(TicketPanelView())
     bot.add_view(AdminReplyView())
