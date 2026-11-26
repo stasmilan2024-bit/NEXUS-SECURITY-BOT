@@ -897,6 +897,21 @@ async def before_weekly_loop():
 async def on_ready():
     print(f'Бот увійшов як {bot.user} і працює успішно!')
     await bot.change_presence(activity=None)
+    # Примусово очищаємо біографію (About Me / Description) профілю бота в Discord
+    try:
+        await bot.http.request(
+            discord.http.Route("PATCH", "/applications/@me"),
+            json={"description": ""}
+        )
+    except Exception:
+        pass
+    try:
+        await bot.http.request(
+            discord.http.Route("PATCH", "/users/@me"),
+            json={"bio": ""}
+        )
+    except Exception:
+        pass
     await restore_data_from_discord()
     bot.add_view(TicketPanelView())
     bot.add_view(AdminReplyView())
