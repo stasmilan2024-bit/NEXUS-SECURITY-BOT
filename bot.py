@@ -268,7 +268,6 @@ def format_voice_time(total_seconds):
         return f"{seconds} сек."
 
 
-
 def exp_for_level(level: int) -> int:
     """Повертає мінімальний сумарний EXP для досягнення заданого рівня (1..500)."""
     if level <= 1:
@@ -793,109 +792,9 @@ async def vkick_room(ctx, member: discord.Member = None):
         await channel.set_permissions(member, connect=False)
         await ctx.send(f"🚫 {member.mention} вигнано з вашої кімнати!", delete_after=10)
     else:
-        await ctx.send("❌ Цього гравця немає у вашій кімнаті!", delete_after=5 
-
-def _query_mta_ase_sync(host: str, query_port: int, timeout: float = 1.2):
-    """Запитує статус сервера MTA:SA через протокол ASE (UDP)."""
-    import socket
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(timeout)
-    try:
-        sock.sendto(b"s", (host, query_port))
-        data, _ = sock.recvfrom(8192)
-        if not data or len(data) < 5:
-            return None
-
-        idx = 4 if data.startswith(b"EYE1") else 0
-        payload = data[idx:]
-
-        def read_str(buf, pos):
-            if pos >= len(buf):
-                return "", pos
-            length = buf[pos]
-            pos += 1
-            if length <= 0:
-                return "", pos
-            end = min(len(buf), pos + length - 1)
-            val = buf[pos:end].decode("latin-1", errors="ignore")
-            return val, pos + length
-
-        _, pos = read_str(payload, 0)       # game
-        _, pos = read_str(payload, pos)      # port
-        _, pos = read_str(payload, pos)      # name
-        _, pos = read_str(payload, pos)      # gamemode
-        _, pos = read_str(payload, pos)      # map
-        _, pos = read_str(payload, pos)      # version
-        _, pos = read_str(payload, pos)      # passworded
-
-        if pos + 2 > len(payload):
-            return None
-
-        players = payload[pos]
-        max_players = payload[pos + 1]
-        if max_players <= 0 or max_players > 4096:
-            return None
-        return int(players), int(max_players)
-    except Exception:
-        return None
-    finally:
-        sock.close()
+        await ctx.send("❌ Цього гравця немає у вашій кімнаті!", delete_after=5)
 
 
-def _query_mta_http_sync(host: str, http_port: int, game_port: int, timeout: float = 1.5):
-    """Запасний запит онлайну MTA через HTTP-порт сервера (якщо UDP заблокований хостингом)."""
-    import urllib.request
-    import xml.etree.ElementTree as ET
-
-    urls = [
-        f"http://{host}:{http_port}/",
-        f"http://{host}:{http_port}/status/",
-        f"http://{host}:{game_port}/",
-    ]
-    for url in urls:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = resp.read().decode("utf-8", errors="ignore")
-                if not body:
-                    continue
-                # Спроба розпарсити XML або текстові поля MTA server info
-                try:
-                    root = ET.fromstring(body)
-                    p_el = root.find(".//players") or root.find(".//online")
-                    m_el = root.find(".//maxplayers") or root.find(".//max_players")
-                    if p_el is not None and p_el.text and p_el.text.strip().isdigit():
-                        players = int(p_el.text.strip())
-                        max_players = int(m_el.text.strip()) if (m_el is not None and m_el.text and m_el.text.strip().isdigit()) else 100
-                        return players, max_players
-                except Exception:
-                    pass
-
-                m = re.search(r'(?:players|online)["\s:=<>/]+(\d+)\s*(?:/|of|out of)\s*(\d+)', body, re.IGNORECASE)
-                if m:
-                    return int(m.group(1)), int(m.group(2))
-        except Exception:
-            continue
-    return None
-
-
-async def get_mta_online_text() -> str:
-    global mta_last_online_str
-    loop = asyncio.get_running_loop()
-    res = await loop.run_in_executor(None, _query_mta_ase_sync, MTA_SERVER_IP, MTA_QUERY_PORT, 1.2)
-    if res is None:
-        res = await loop.run_in_executor(None, _query_mta_ase_sync, MTA_SERVER_IP, MTA_SERVER_PORT, 1.2)
-    if res is None:
-        res = await loop.run_in_executor(None, _query_mta_http_sync, MTA_SERVER_IP, MTA_HTTP_PORT, MTA_SERVER_PORT, 1.5)
-    if res is not None:
-        players, max_players = res
-        mta_last_online_str = f"{players}/{max_players}"
-    return mta_last_online_str
-
-
-async def update_bot_bio_online():
-    """Оновлення онлайну MTA у фоновому режимі без відображення статусу та опису бота."""
-    await get_mta_online_text()
 # --- ФОНОВІ ЗАДАЧІ ---
 @tasks.loop(seconds=1)
 async def voice_counter_loop():
@@ -996,7 +895,6 @@ async def before_weekly_loop():
 async def on_ready():
     print(f'Бот увійшов як {bot.user} і працює успішно!')
     await restore_data_from_discord()
-    await update_bot_bio_online()
     bot.add_view(TicketPanelView())
     bot.add_view(AdminReplyView())
     await setup_ticket_panel()
