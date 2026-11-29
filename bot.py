@@ -54,7 +54,8 @@ def serialize_data_dict():
         "voice": {str(k): v for k, v in user_voice_seconds.items() if v > 0},
         "coins": {str(k): v for k, v in user_coins.items() if v > 0},
         "exp": {str(k): v for k, v in user_exp.items() if v > 0},
-        "levels": {str(k): v for k, v in user_levels.items() if v > 1}
+        "levels": {str(k): v for k, v in user_levels.items() if v > 1},
+        "last_activity": {str(k): v for k, v in user_last_activity.items()}
     }
 
 def apply_data_dict(data: dict):
@@ -73,6 +74,9 @@ def apply_data_dict(data: dict):
         min_exp = exp_for_level(user_levels[uid])
         if user_exp[uid] < min_exp:
             user_exp[uid] = min_exp
+    for k, v in data.get("last_activity", {}).items():
+        uid = int(k)
+        user_last_activity[uid] = max(user_last_activity.get(uid, 0.0), float(v))
 
 def load_data():
     if os.path.exists(DATA_FILE):
@@ -99,6 +103,55 @@ role_delete_history = collections.defaultdict(list)
 last_user_messages = collections.defaultdict(list)
 admin_spam_warnings = collections.defaultdict(int)
 last_daily_claim = {}
+
+INACTIVITY_RESET_DAYS = 3
+user_last_activity = {}  # user_id -> timestamp (float)
+
+
+def reset_user_activity(user_id: int):
+    """Повністю обнулює активність користувача (повідомлення, войс, EXP та рівень)."""
+    user_messages[user_id] = 0
+    user_voice_seconds[user_id] = 0
+    user_exp[user_id] = 0
+    user_levels[user_id] = 1
+    user_last_activity.pop(user_id, None)
+
+
+def touch_user_activity(user_id: int):
+    """Оновлює час останньої активності користувача."""
+    user_last_activity[user_id] = datetime.now(timezone.utc).timestamp()
+
+
+async def check_inactive_users_reset():
+    """Перевіряє, чи не було активності у користувачів понад 3 дні, і обнулює її."""
+    if not data_restored:
+        return
+    now_ts = datetime.now(timezone.utc).timestamp()
+    threshold_seconds = INACTIVITY_RESET_DAYS * 86400
+    tracked_ids = set(user_messages.keys()) | set(user_voice_seconds.keys()) | set(user_exp.keys()) | set(user_levels.keys())
+    reset_any = False
+
+    for uid in tracked_ids:
+        has_activity = (
+            user_messages.get(uid, 0) > 0
+            or user_voice_seconds.get(uid, 0) > 0
+            or user_exp.get(uid, 0) > 0
+            or user_levels.get(uid, 1) > 1
+        )
+        if not has_activity:
+            continue
+
+        last_ts = user_last_activity.get(uid)
+        if last_ts is None:
+            user_last_activity[uid] = now_ts
+            reset_any = True
+        elif (now_ts - last_ts) >= threshold_seconds:
+            reset_user_activity(uid)
+            reset_any = True
+
+    if reset_any:
+        save_data()
+        await sync_cloud_backup()
 
 # --- НАЛАШТУВАННЯ БЕЗПЕКИ ---
 MIN_ACCOUNT_AGE_DAYS = 7
@@ -807,6 +860,7 @@ async def voice_counter_loop():
             if member.voice and member.voice.channel and not member.bot:
                 user_voice_seconds[member.id] += 1
                 user_exp[member.id] += 1
+                touch_user_activity(member.id)
                 bot.loop.create_task(check_and_update_level(member, guild))
                 if user_voice_seconds[member.id] % 300 == 0:
                     user_coins[member.id] += 5
@@ -816,6 +870,7 @@ async def activity_loop():
     global stats_message_id
     if not data_restored:
         return
+    await check_inactive_users_reset()
     save_data()
     poland_time = datetime.now(timezone.utc) + timedelta(hours=1)
 
@@ -946,24 +1001,65 @@ async def on_message(message):
 
     if not is_admin_or_mod:
         content_lower = message.content.lower()
-        scam_keywords = ["free nitro", "steam gift", "airdrop", "discord.gift", "discrod", "dlscord", "@everyone", "@here"]
-        has_scam = any(word in content_lower for word in scam_keywords)
+        attachment_names = " ".join(att.filename.lower() for att in message.attachments)
+        combined_text = f"{content_lower} {attachment_names}"
+
+        scam_and_ad_keywords = [
+            "free nitro", "steam gift", "airdrop", "discord.gift", "discrod", "dlscord",
+            "@everyone", "@here", "t.me/", "telegram.me/", "vk.com/", "bit.ly/", "tinyurl.com/",
+            "казино", "casino", "слоти", "слоты", "slots", "рулетка", "roulette",
+            "фріспіни", "фриспины", "freespins", "free spins", "депозит", "бездеп",
+            "1win", "1вин", "pin-up", "pinup", "пинап", "пінап", "parimatch", "париматч", "паріматч",
+            "favbet", "фавбет", "cosmolot", "космолот", "vbet", "вбет", "vulkan", "вулкан",
+            "joker", "джокер", "melbet", "мелбет", "1xbet", "1хбет", "mostbet", "мостбет",
+            "betwinner", "бетвиннер", "azino", "азино", "stake", "bc.game", "драгон мани", "dragon money",
+            "ставки на спорт", "букмекер", "промокод", "promo code", "promocode",
+            "заробіток в інтернеті", "заработок в интернете", "легкі гроші", "легкие деньги",
+            "пассивный доход", "пасивний дохід", "арбитраж", "арбітраж", "крипто", "crypto",
+            "сигналы", "сигнали", "трейдинг", "trading", "бінарні опціони", "бинарные опционы",
+            "переходи в тг", "переходь в тг", "наш телеграм", "наш канал", "пиши в лс", "пишіть в пп",
+            "продам вирты", "продам вірти", "продажа аккаунтов", "продаж акаунтів",
+            "купить вирты", "купити вірти", "буст аккаунтов", "читы", "чіти", "aimbot", "wallhack"
+        ]
+        has_scam_or_ad = any(word in combined_text for word in scam_and_ad_keywords)
         has_mass_mentions = len(message.mentions) >= 4
 
-        if has_scam or has_mass_mentions:
+        # Перевірка на приховані домени без http/www (наприклад: site.com, play.bet, server.ru, promo.ua)
+        hidden_domain_pattern = r'(?<![\w@])(?:[a-z0-9-]+\.)+(?:com|net|org|ru|ua|su|io|gg|me|xyz|top|site|online|club|win|bet|casino|vip|pro|info|biz|cc|tv|store|shop|app|fun)(?:/[^\s]*)?'
+        has_hidden_domain = bool(re.search(hidden_domain_pattern, content_lower))
+
+        if has_scam_or_ad or has_mass_mentions or has_hidden_domain:
             try:
                 await message.delete()
-                await message.author.timeout(timedelta(hours=24), reason="Anti-Scam / Масові згадки")
+                await message.author.timeout(timedelta(hours=24), reason="Anti-Scam / Реклама / Казино")
                 await message.channel.purge(limit=20, check=lambda m: m.author.id == author_id)
                 await send_log(
                     message.guild,
-                    "🚨 Anti-Scam / Raid-Ping",
-                    f"Користувач {message.author.mention} спробував надіслати фішинг або масовий тег.\n**Дія:** Повідомлення видалено, видано ізоляцію на **24 години**.",
+                    "🚨 Anti-Scam / Реклама / Казино",
+                    f"Користувач {message.author.mention} спробував надіслати рекламу, казино, фішинг або масовий тег.\n**Повідомлення:** `{message.content[:300]}`\n**Дія:** Повідомлення видалено, видано ізоляцію на **24 години**.",
                     discord.Color.dark_red(),
                     ping_owner=True
                 )
             except Exception as e:
-                print(f"Помилка Anti-Scam: {e}")
+                print(f"Помилка Anti-Scam/Реклама: {e}")
+            return
+
+        # Заборона надсилання фото, відео та інших вкладень звичайним гравцям (захист від банерів реклами та казино)
+        if message.attachments:
+            try:
+                await message.delete()
+                await message.channel.send(
+                    f'🚫 {message.author.mention}, надсилання фото та медіафайлів гравцям заборонено!',
+                    delete_after=5
+                )
+                await send_log(
+                    message.guild,
+                    "Блокування фото / медіафайлу",
+                    f"Користувач {message.author.mention} спробував надіслати вкладення у {message.channel.mention} (видалено).",
+                    discord.Color.orange()
+                )
+            except Exception as e:
+                print(f"Помилка видалення вкладення: {e}")
             return
 
         url_pattern = r'(https?://[^\s]+|www\.[^\s]+|discord\.gg/[^\s]+)'
@@ -978,6 +1074,7 @@ async def on_message(message):
 
     user_messages[author_id] += 1
     user_exp[author_id] += 15
+    touch_user_activity(author_id)
     await check_and_update_level(message.author, message.guild)
     
     earned_ec = 1
@@ -1236,6 +1333,9 @@ async def text_links(ctx):
 
 @bot.event
 async def on_member_ban(guild, user):
+    reset_user_activity(user.id)
+    save_data()
+    await sync_cloud_backup()
     async for entry in guild.audit_logs(limit=1, action=discord.AuditLogAction.ban):
         executor = entry.user
         if executor.bot or is_trusted_role_manager(guild, executor):
