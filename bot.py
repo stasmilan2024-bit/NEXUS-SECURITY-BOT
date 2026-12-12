@@ -104,6 +104,25 @@ last_user_messages = collections.defaultdict(list)
 admin_spam_warnings = collections.defaultdict(int)
 last_daily_claim = {}
 
+voice_session_start = {}  # user_id -> timestamp (float)
+
+
+async def get_audit_entry(guild: discord.Guild, action: discord.AuditLogAction, target_id: int = None, max_age_seconds: float = 8.0):
+    """Отримує свіжий запис з журналу аудиту Discord, щоб точно визначити виконавця дії."""
+    if not guild:
+        return None
+    try:
+        now = datetime.now(timezone.utc)
+        async for entry in guild.audit_logs(limit=5, action=action):
+            if (now - entry.created_at).total_seconds() > max_age_seconds:
+                continue
+            if target_id is None or (entry.target and getattr(entry.target, "id", None) == target_id):
+                return entry
+    except Exception as e:
+        print(f"Помилка читання журналу аудиту ({action}): {e}")
+    return None
+
+
 INACTIVITY_RESET_DAYS = 3
 user_last_activity = {}  # user_id -> timestamp (float)
 
@@ -143,6 +162,7 @@ async def check_inactive_users_reset():
 
         last_ts = user_last_activity.get(uid)
         if last_ts is None:
+            # Якщо час останньої активності ще не зафіксовано, ставимо поточний момент
             user_last_activity[uid] = now_ts
             reset_any = True
         elif (now_ts - last_ts) >= threshold_seconds:
@@ -152,6 +172,7 @@ async def check_inactive_users_reset():
     if reset_any:
         save_data()
         await sync_cloud_backup()
+
 
 # --- НАЛАШТУВАННЯ БЕЗПЕКИ ---
 MIN_ACCOUNT_AGE_DAYS = 7
@@ -194,7 +215,8 @@ URL_TG_BOT = "🚧 В розробці"
 URL_TIKTOK = "https://www.tiktok.com/@your_tiktok"          
 URL_INSTAGRAM = "https://www.instagram.com/your_instagram"  
 
-# --- ID РОЛЕЙ АКТИВНОСТІ ---
+# --- ID БАЗОВОЇ РОЛІ ГРАВЦЯ ТА РОЛЕЙ АКТИВНОСТІ ---
+ROLE_PLAYER_ELITE_RP_ID = 1405600603601764425  # Гравець ELITE RP
 ROLE_ACTIVE_ID = 1405600607427100854      
 ROLE_MASTER_ID = 1405600608576213002      
 ROLE_INCREDIBLE_ID = 1405600522010103949  
@@ -610,6 +632,14 @@ async def on_member_join(member: discord.Member):
             print(f"Помилка Anti-Twink: {e}")
         return
 
+    # Видаємо ТІЛЬКИ базову роль "Гравець ELITE RP" (старі ролі після виходу не повертаються)
+    base_role = guild.get_role(ROLE_PLAYER_ELITE_RP_ID)
+    if base_role:
+        try:
+            await member.add_roles(base_role, reason="Автовидача базової ролі Гравець ELITE RP при вході")
+        except Exception as e:
+            print(f"Помилка видачі ролі Гравець ELITE RP: {e}")
+
     channel = guild.get_channel(WELCOME_CHANNEL_ID)
     if channel:
         embed = discord.Embed(
@@ -619,10 +649,28 @@ async def on_member_join(member: discord.Member):
         )
         embed.set_thumbnail(url=member.display_avatar.url)
         await channel.send(embed=embed)
-    await send_log(guild, "Новий учасник", f"Користувач {member.mention} (`{member.name}`) пройшов перевірку безпеки та приєднався.", discord.Color.green())
+    await send_log(
+        guild,
+        "Новий учасник",
+        f"Користувач {member.mention} (`{member.name}`) пройшов перевірку безпеки, приєднався та отримав тільки роль **{base_role.name if base_role else 'Гравець ELITE RP'}**.",
+        discord.Color.green()
+    )
 
 
 # --- 🧬 КОНТРОЛЬ ЦІЛІСНОСТІ ПРАВ, РОЛЕЙ ТА ВЕБХУКІВ ---
+
+@bot.event
+async def on_guild_role_create(role: discord.Role):
+    guild = role.guild
+    entry = await get_audit_entry(guild, discord.AuditLogAction.role_create, role.id)
+    executor_txt = f"{entry.user.mention} (`{entry.user}`)" if entry and entry.user else "Невідомо"
+    await send_log(
+        guild,
+        "➕ Створення ролі",
+        f"**Роль:** {role.mention} (`{role.name}` | ID: `{role.id}`)\n**Хто створив:** {executor_txt}",
+        discord.Color.green()
+    )
+
 
 @bot.event
 async def on_guild_role_update(before: discord.Role, after: discord.Role):
@@ -644,16 +692,43 @@ async def on_guild_role_update(before: discord.Role, after: discord.Role):
         before.permissions.manage_channels
     ]
 
+    entry = await get_audit_entry(guild, discord.AuditLogAction.role_update, after.id)
+    executor = entry.user if entry else None
+
     if any(dangerous_perms) and not any(before_dangerous):
-        async for entry in guild.audit_logs(limit=1, action=discord.AuditLogAction.role_update):
-            if entry.target.id == after.id and not entry.user.bot:
-                if is_trusted_role_manager(guild, entry.user):
-                    break
-                try:
-                    await after.edit(permissions=before.permissions, reason="Anti-Privilege Escalation: Відкат небезпечних прав")
-                except Exception:
-                    pass
-                await punish_rogue_admin(guild, entry.user, f"Спроба видати небезпечні права ролі `{after.name}`")
+        if executor and not executor.bot and not is_trusted_role_manager(guild, executor):
+            try:
+                await after.edit(permissions=before.permissions, reason="Anti-Privilege Escalation: Відкат небезпечних прав")
+            except Exception:
+                pass
+            await punish_rogue_admin(guild, executor, f"Спроба видати небезпечні права ролі `{after.name}`")
+            return
+
+    changes = []
+    if before.name != after.name:
+        changes.append(f"**Назва:** `{before.name}` → `{after.name}`")
+    if before.color != after.color:
+        changes.append(f"**Колір:** `{before.color}` → `{after.color}`")
+    if before.hoist != after.hoist:
+        changes.append(f"**Окремо в списку:** `{before.hoist}` → `{after.hoist}`")
+    if before.mentionable != after.mentionable:
+        changes.append(f"**Згадування:** `{before.mentionable}` → `{after.mentionable}`")
+    if before.permissions != after.permissions:
+        added_p = [name for name, val in after.permissions if val and not getattr(before.permissions, name)]
+        removed_p = [name for name, val in before.permissions if val and not getattr(after.permissions, name)]
+        if added_p:
+            changes.append(f"**Додано права:** `{', '.join(added_p)}`")
+        if removed_p:
+            changes.append(f"**Забрано права:** `{', '.join(removed_p)}`")
+
+    if changes:
+        executor_txt = f"{executor.mention} (`{executor}`)" if executor else "Невідомо"
+        await send_log(
+            guild,
+            "⚙️ Зміна ролі",
+            f"**Роль:** {after.mention} (`{after.name}`)\n**Хто змінив:** {executor_txt}\n" + "\n".join(changes),
+            discord.Color.gold()
+        )
 
 
 @bot.event
@@ -664,28 +739,67 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         added_roles = [r for r in after.roles if r not in before.roles]
         removed_roles = [r for r in before.roles if r not in after.roles]
 
+        await asyncio.sleep(0.4)
+        entry = await get_audit_entry(guild, discord.AuditLogAction.member_role_update, after.id, max_age_seconds=10.0)
+        executor = entry.user if entry else None
+        executor_txt = f"{executor.mention} (`{executor}`)" if executor else "Система / Бот (не визначено в аудиті)"
+
         for role in added_roles:
             if role.permissions.administrator or role.permissions.manage_guild:
-                async for entry in guild.audit_logs(limit=1, action=discord.AuditLogAction.member_role_update):
-                    if entry.target.id == after.id and not entry.user.bot:
-                        if is_trusted_role_manager(guild, entry.user):
-                            break
-                        try:
-                            await after.remove_roles(role, reason="Anti-Admin Grant: Несанкціонована видача адмін-ролі")
-                        except Exception:
-                            pass
-                        await punish_rogue_admin(guild, entry.user, f"Спроба видати адмін-роль `{role.name}` гравцю `{after}`")
-                        return
+                if executor and not executor.bot and not is_trusted_role_manager(guild, executor):
+                    try:
+                        await after.remove_roles(role, reason="Anti-Admin Grant: Несанкціонована видача адмін-ролі")
+                    except Exception:
+                        pass
+                    await punish_rogue_admin(guild, executor, f"Спроба видати адмін-роль `{role.name}` гравцю `{after}`")
+                    return
 
-            await send_log(guild, "Видача ролі", f"Користувачу {after.mention} видано роль **{role.name}**.", discord.Color.green())
+            await send_log(
+                guild,
+                "🎖️ Видача ролі",
+                f"**Хто видав:** {executor_txt}\n**Кому видано:** {after.mention} (`{after}`)\n**Яку роль видано:** {role.mention} (`{role.name}`)",
+                discord.Color.green()
+            )
         
         for role in removed_roles:
-            await send_log(guild, "Зняття ролі", f"З користувача {after.mention} знято роль **{role.name}**.", discord.Color.red())
+            await send_log(
+                guild,
+                "🔻 Зняття ролі",
+                f"**Хто зняв:** {executor_txt}\n**З кого знято:** {after.mention} (`{after}`)\n**Яку роль знято:** {role.mention} (`{role.name}`)",
+                discord.Color.red()
+            )
 
     if before.nick != after.nick:
         old_nick = before.nick or before.name
         new_nick = after.nick or after.name
-        await send_log(guild, "Зміна нікнейма", f"Користувач {after.mention} змінив нікнейм:\nСтарий: `{old_nick}`\nНовий: `{new_nick}`", discord.Color.purple())
+        entry = await get_audit_entry(guild, discord.AuditLogAction.member_update, after.id)
+        executor_txt = f"{entry.user.mention} (`{entry.user}`)" if entry and entry.user else after.mention
+        await send_log(
+            guild,
+            "✏️ Зміна нікнейма",
+            f"**Гравець:** {after.mention} (`{after}`)\n**Хто змінив:** {executor_txt}\n**Старий нік:** `{old_nick}`\n**Новий нік:** `{new_nick}`",
+            discord.Color.purple()
+        )
+
+    if before.timed_out_until != after.timed_out_until:
+        entry = await get_audit_entry(guild, discord.AuditLogAction.member_update, after.id)
+        executor_txt = f"{entry.user.mention} (`{entry.user}`)" if entry and entry.user else "Невідомо"
+        reason_txt = entry.reason if (entry and entry.reason) else "Не вказано"
+        if after.timed_out_until is not None:
+            until_ts = int(after.timed_out_until.timestamp())
+            await send_log(
+                guild,
+                "🔇 Видача ізоляції (Timeout)",
+                f"**Кому:** {after.mention} (`{after}`)\n**Хто видав:** {executor_txt}\n**До:** <t:{until_ts}:F>\n**Причина:** {reason_txt}",
+                discord.Color.red()
+            )
+        else:
+            await send_log(
+                guild,
+                "🔊 Зняття ізоляції (Timeout)",
+                f"**З кого:** {after.mention} (`{after}`)\n**Хто зняв:** {executor_txt}",
+                discord.Color.green()
+            )
 
 
 @bot.event
@@ -729,6 +843,7 @@ async def on_voice_state_update(member, before, after):
         return
 
     guild = member.guild
+    now_ts = datetime.now(timezone.utc).timestamp()
 
     if after.channel and after.channel.id == CREATE_VOICE_CHANNEL_ID:
         category = guild.get_channel(PRIVATE_ROOMS_CATEGORY_ID)
@@ -744,13 +859,75 @@ async def on_voice_state_update(member, before, after):
         except Exception as e:
             print(f"Помилка створення приватної кімнати: {e}")
 
+    # Підвищена чутливість на всі зміни у голосових каналах
     if before.channel != after.channel:
         if before.channel is None and after.channel is not None:
-            await send_log(guild, "Вхід у войс", f"Користувач {member.mention} зайшов у голосовий канал **{after.channel.name}**.", discord.Color.blue())
+            voice_session_start[member.id] = now_ts
+            members_count = len(after.channel.members)
+            await send_log(
+                guild,
+                "🎙️ Вхід у войс",
+                f"**Гравець:** {member.mention} (`{member}`)\n**Канал:** {after.channel.mention} (`{after.channel.name}`)\n**Учасників у каналі:** `{members_count}`",
+                discord.Color.green()
+            )
         elif before.channel is not None and after.channel is None:
-            await send_log(guild, "Вихід з войсу", f"Користувач {member.mention} вийшов із голосового каналу **{before.channel.name}**.", discord.Color.blue())
+            start_ts = voice_session_start.pop(member.id, None)
+            duration_txt = format_voice_time(int(now_ts - start_ts)) if start_ts else "Не зафіксовано"
+            disc_entry = await get_audit_entry(guild, discord.AuditLogAction.member_disconnect, max_age_seconds=5.0)
+            extra_disc = ""
+            if disc_entry and disc_entry.user and disc_entry.user.id != member.id:
+                extra_disc = f"\n**Відключив модератор:** {disc_entry.user.mention} (`{disc_entry.user}`)"
+            await send_log(
+                guild,
+                "📴 Вихід з войсу",
+                f"**Гравець:** {member.mention} (`{member}`)\n**Канал:** {before.channel.mention} (`{before.channel.name}`)\n**Час у войсі за сесію:** `{duration_txt}`{extra_disc}",
+                discord.Color.red()
+            )
         elif before.channel is not None and after.channel is not None:
-            await send_log(guild, "Переміщення у войсі", f"Користувач {member.mention} перейшов з **{before.channel.name}** у **{after.channel.name}**.", discord.Color.blue())
+            move_entry = await get_audit_entry(guild, discord.AuditLogAction.member_move, max_age_seconds=5.0)
+            mover_txt = ""
+            if move_entry and move_entry.user and move_entry.user.id != member.id:
+                mover_txt = f"\n**Хто перемістив:** {move_entry.user.mention} (`{move_entry.user}`)"
+            await send_log(
+                guild,
+                "🔀 Переміщення у войсі",
+                f"**Гравець:** {member.mention} (`{member}`)\n**З каналу:** {before.channel.mention} (`{before.channel.name}`)\n**У канал:** {after.channel.mention} (`{after.channel.name}`){mover_txt}",
+                discord.Color.blue()
+            )
+    else:
+        # Фіксація дій всередині голосового каналу (мікрофон, звук, стрім, камера, серверний мут)
+        ch_mention = after.channel.mention if after.channel else "Невідомо"
+        voice_events = []
+
+        if before.mute != after.mute:
+            entry = await get_audit_entry(guild, discord.AuditLogAction.member_update, member.id, max_age_seconds=5.0)
+            by_who = f" (видав {entry.user.mention})" if entry and entry.user else ""
+            voice_events.append(f"🔇 **Серверний мут мікрофона:** `{'Увімкнено' if after.mute else 'Знято'}`{by_who}")
+
+        if before.deaf != after.deaf:
+            entry = await get_audit_entry(guild, discord.AuditLogAction.member_update, member.id, max_age_seconds=5.0)
+            by_who = f" (видав {entry.user.mention})" if entry and entry.user else ""
+            voice_events.append(f"🔕 **Серверне вимкнення звуку:** `{'Увімкнено' if after.deaf else 'Знято'}`{by_who}")
+
+        if before.self_mute != after.self_mute:
+            voice_events.append(f"🎤 **Мікрофон гравця:** `{'Вимкнув' if after.self_mute else 'Увімкнув'}`")
+
+        if before.self_deaf != after.self_deaf:
+            voice_events.append(f"🎧 **Звук навушників:** `{'Вимкнув' if after.self_deaf else 'Увімкнув'}`")
+
+        if before.self_stream != after.self_stream:
+            voice_events.append(f"🖥️ **Демонстрація екрану (стрім):** `{'Запустив' if after.self_stream else 'Завершив'}`")
+
+        if before.self_video != after.self_video:
+            voice_events.append(f"📹 **Веб-камера:** `{'Увімкнув' if after.self_video else 'Вимкнув'}`")
+
+        if voice_events:
+            await send_log(
+                guild,
+                "🎚️ Активність у войсі",
+                f"**Гравець:** {member.mention} (`{member}`)\n**Канал:** {ch_mention}\n" + "\n".join(voice_events),
+                discord.Color.blurple()
+            )
 
     if before.channel and before.channel.id in active_private_channels:
         if len(before.channel.members) == 0:
@@ -1336,11 +1513,19 @@ async def on_member_ban(guild, user):
     reset_user_activity(user.id)
     save_data()
     await sync_cloud_backup()
-    async for entry in guild.audit_logs(limit=1, action=discord.AuditLogAction.ban):
-        executor = entry.user
-        if executor.bot or is_trusted_role_manager(guild, executor):
-            return
+    entry = await get_audit_entry(guild, discord.AuditLogAction.ban, user.id)
+    executor = entry.user if entry else None
+    reason_txt = entry.reason if (entry and entry.reason) else "Не вказано"
+    executor_txt = f"{executor.mention} (`{executor}`)" if executor else "Невідомо"
 
+    await send_log(
+        guild,
+        "🔨 Бан користувача",
+        f"**Кого забанили:** {user.mention} (`{user}` | ID: `{user.id}`)\n**Хто забанив:** {executor_txt}\n**Причина:** {reason_txt}\n**Активність:** Автоматично обнулена",
+        discord.Color.dark_red()
+    )
+
+    if executor and not executor.bot and not is_trusted_role_manager(guild, executor):
         now = datetime.now()
         ban_history[executor.id].append(now)
         ban_history[executor.id] = [t for t in ban_history[executor.id] if now - t < timedelta(seconds=10)]
@@ -1348,14 +1533,127 @@ async def on_member_ban(guild, user):
         if len(ban_history[executor.id]) >= 2:
             await punish_rogue_admin(guild, executor, "Anti-Nuke: Масовий бан учасників")
 
+
+@bot.event
+async def on_member_unban(guild, user):
+    entry = await get_audit_entry(guild, discord.AuditLogAction.unban, user.id)
+    executor_txt = f"{entry.user.mention} (`{entry.user}`)" if entry and entry.user else "Невідомо"
+    await send_log(
+        guild,
+        "🕊️ Розбан користувача",
+        f"**Кого розбанили:** {user.mention} (`{user}` | ID: `{user.id}`)\n**Хто розбанив:** {executor_txt}",
+        discord.Color.green()
+    )
+
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    guild = member.guild
+    voice_session_start.pop(member.id, None)
+    await asyncio.sleep(0.4)
+    kick_entry = await get_audit_entry(guild, discord.AuditLogAction.kick, member.id, max_age_seconds=6.0)
+    if kick_entry and kick_entry.user:
+        reason_txt = kick_entry.reason if kick_entry.reason else "Не вказано"
+        await send_log(
+            guild,
+            "👢 Кік з сервера",
+            f"**Кого кікнули:** {member.mention} (`{member}` | ID: `{member.id}`)\n**Хто кікнув:** {kick_entry.user.mention} (`{kick_entry.user}`)\n**Причина:** {reason_txt}",
+            discord.Color.orange()
+        )
+    else:
+        await send_log(
+            guild,
+            "🚪 Вихід з сервера",
+            f"**Гравець:** {member.mention} (`{member}` | ID: `{member.id}`)\n**Примітка:** Ролі скинуто (при повторному вході видається тільки роль `Гравець ELITE RP`).",
+            discord.Color.light_grey()
+        )
+
+
+@bot.event
+async def on_message_edit(before: discord.Message, after: discord.Message):
+    if before.author.bot or before.guild is None:
+        return
+    if before.content == after.content:
+        return
+    old_txt = before.content[:900] if before.content else "*[Порожньо]*"
+    new_txt = after.content[:900] if after.content else "*[Порожньо]*"
+    await send_log(
+        before.guild,
+        "📝 Редагування повідомлення",
+        f"**Автор:** {before.author.mention} (`{before.author}`)\n**Канал:** {before.channel.mention}\n**Було:** {old_txt}\n**Стало:** {new_txt}",
+        discord.Color.gold()
+    )
+
+
+@bot.event
+async def on_bulk_message_delete(messages):
+    if not messages:
+        return
+    first = messages[0]
+    if not first.guild:
+        return
+    entry = await get_audit_entry(first.guild, discord.AuditLogAction.message_bulk_delete, first.channel.id)
+    executor_txt = f"{entry.user.mention} (`{entry.user}`)" if entry and entry.user else "Невідомо"
+    await send_log(
+        first.guild,
+        "🧹 Масове видалення повідомлень",
+        f"**Канал:** {first.channel.mention}\n**Кількість видалених:** `{len(messages)}`\n**Хто очистив:** {executor_txt}",
+        discord.Color.orange()
+    )
+
+
+@bot.event
+async def on_guild_channel_create(channel):
+    guild = channel.guild
+    entry = await get_audit_entry(guild, discord.AuditLogAction.channel_create, channel.id)
+    executor_txt = f"{entry.user.mention} (`{entry.user}`)" if entry and entry.user else "Невідомо"
+    await send_log(
+        guild,
+        "📁 Створення каналу",
+        f"**Канал:** {channel.mention} (`{channel.name}`)\n**Тип:** `{channel.type}`\n**Хто створив:** {executor_txt}",
+        discord.Color.green()
+    )
+
+
+@bot.event
+async def on_guild_channel_update(before, after):
+    guild = after.guild
+    changes = []
+    if before.name != after.name:
+        changes.append(f"**Назва:** `{before.name}` → `{after.name}`")
+    if getattr(before, "topic", None) != getattr(after, "topic", None):
+        changes.append(f"**Опис:** `{before.topic or 'Немає'}` → `{after.topic or 'Немає'}`")
+    if getattr(before, "slowmode_delay", None) != getattr(after, "slowmode_delay", None):
+        changes.append(f"**Повільний режим:** `{before.slowmode_delay}с` → `{after.slowmode_delay}с`")
+    if getattr(before, "user_limit", None) != getattr(after, "user_limit", None):
+        changes.append(f"**Ліміт учасників:** `{before.user_limit}` → `{after.user_limit}`")
+
+    if changes:
+        entry = await get_audit_entry(guild, discord.AuditLogAction.channel_update, after.id)
+        executor_txt = f"{entry.user.mention} (`{entry.user}`)" if entry and entry.user else "Невідомо"
+        await send_log(
+            guild,
+            "🛠️ Зміна каналу",
+            f"**Канал:** {after.mention} (`{after.name}`)\n**Хто змінив:** {executor_txt}\n" + "\n".join(changes),
+            discord.Color.blue()
+        )
+
+
 @bot.event
 async def on_guild_channel_delete(channel):
     guild = channel.guild
-    async for entry in guild.audit_logs(limit=1, action=discord.AuditLogAction.channel_delete):
-        executor = entry.user
-        if executor.bot or is_trusted_role_manager(guild, executor):
-            return
+    entry = await get_audit_entry(guild, discord.AuditLogAction.channel_delete, channel.id)
+    executor = entry.user if entry else None
+    executor_txt = f"{executor.mention} (`{executor}`)" if executor else "Невідомо"
 
+    await send_log(
+        guild,
+        "🗑️ Видалення каналу",
+        f"**Назва каналу:** `{channel.name}` (ID: `{channel.id}`)\n**Тип:** `{channel.type}`\n**Хто видалив:** {executor_txt}",
+        discord.Color.red()
+    )
+
+    if executor and not executor.bot and not is_trusted_role_manager(guild, executor):
         now = datetime.now()
         channel_delete_history[executor.id].append(now)
         channel_delete_history[executor.id] = [t for t in channel_delete_history[executor.id] if now - t < timedelta(seconds=10)]
@@ -1363,20 +1661,80 @@ async def on_guild_channel_delete(channel):
         if len(channel_delete_history[executor.id]) >= 2:
             await punish_rogue_admin(guild, executor, "Anti-Nuke: Масове видалення каналів")
 
+
 @bot.event
 async def on_guild_role_delete(role):
     guild = role.guild
-    async for entry in guild.audit_logs(limit=1, action=discord.AuditLogAction.role_delete):
-        executor = entry.user
-        if executor.bot or is_trusted_role_manager(guild, executor):
-            return
+    entry = await get_audit_entry(guild, discord.AuditLogAction.role_delete, role.id)
+    executor = entry.user if entry else None
+    executor_txt = f"{executor.mention} (`{executor}`)" if executor else "Невідомо"
 
+    await send_log(
+        guild,
+        "❌ Видалення ролі",
+        f"**Назва ролі:** `{role.name}` (ID: `{role.id}`)\n**Хто видалив:** {executor_txt}",
+        discord.Color.red()
+    )
+
+    if executor and not executor.bot and not is_trusted_role_manager(guild, executor):
         now = datetime.now()
         role_delete_history[executor.id].append(now)
         role_delete_history[executor.id] = [t for t in role_delete_history[executor.id] if now - t < timedelta(seconds=10)]
 
         if len(role_delete_history[executor.id]) >= 2:
             await punish_rogue_admin(guild, executor, "Anti-Nuke: Масове видалення ролей")
+
+
+@bot.event
+async def on_invite_create(invite: discord.Invite):
+    if not invite.guild:
+        return
+    inviter_txt = f"{invite.inviter.mention} (`{invite.inviter}`)" if invite.inviter else "Невідомо"
+    ch_txt = invite.channel.mention if invite.channel else "Невідомо"
+    max_uses = invite.max_uses if invite.max_uses else "Безліміт"
+    await send_log(
+        invite.guild,
+        "🔗 Створення запрошення",
+        f"**Хто створив:** {inviter_txt}\n**Канал:** {ch_txt}\n**Код:** `{invite.code}`\n**Макс. використань:** `{max_uses}`",
+        discord.Color.blue()
+    )
+
+
+@bot.event
+async def on_invite_delete(invite: discord.Invite):
+    if not invite.guild:
+        return
+    entry = await get_audit_entry(invite.guild, discord.AuditLogAction.invite_delete)
+    executor_txt = f"{entry.user.mention} (`{entry.user}`)" if entry and entry.user else "Невідомо"
+    await send_log(
+        invite.guild,
+        "🔗 Видалення запрошення",
+        f"**Код:** `{invite.code}`\n**Хто видалив:** {executor_txt}",
+        discord.Color.orange()
+    )
+
+
+@bot.event
+async def on_guild_update(before: discord.Guild, after: discord.Guild):
+    changes = []
+    if before.name != after.name:
+        changes.append(f"**Назва сервера:** `{before.name}` → `{after.name}`")
+    if before.icon != after.icon:
+        changes.append("**Змінено аватарку сервера**")
+    if before.banner != after.banner:
+        changes.append("**Змінено банер сервера**")
+    if before.verification_level != after.verification_level:
+        changes.append(f"**Рівень перевірки:** `{before.verification_level}` → `{after.verification_level}`")
+
+    if changes:
+        entry = await get_audit_entry(after, discord.AuditLogAction.guild_update, after.id)
+        executor_txt = f"{entry.user.mention} (`{entry.user}`)" if entry and entry.user else "Невідомо"
+        await send_log(
+            after,
+            "🏛️ Зміна налаштувань сервера",
+            f"**Хто змінив:** {executor_txt}\n" + "\n".join(changes),
+            discord.Color.gold()
+        )
 
 
 @bot.tree.command(name="help", description="Доступні команди")
