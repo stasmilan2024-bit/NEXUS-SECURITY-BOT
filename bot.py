@@ -1,4 +1,5 @@
 import os
+import sys
 import re
 import json
 import random
@@ -1797,9 +1798,30 @@ async def slash_ban(interaction: discord.Interaction, member: discord.Member, re
         await interaction.response.send_message(f"❌ Помилка: {e}", ephemeral=True)
 
 
+@bot.event
+async def on_error(event_method: str, *args, **kwargs):
+    print(f"[on_error] Помилка у події {event_method}:", file=sys.stderr)
+    import traceback
+    traceback.print_exc()
+
+
+async def main():
+    token = os.getenv("DISCORD_TOKEN", "").strip()
+    if not token:
+        print("❌ Помилка: Не знайдено або порожня змінна середовища DISCORD_TOKEN!", file=sys.stderr)
+        sys.exit(1)
+    async with bot:
+        await bot.start(token)
+
+
 if __name__ == '__main__':
-    TOKEN = os.getenv("DISCORD_TOKEN")
-    if TOKEN:
-        bot.run(TOKEN)
-    else:
-        print("Помилка: Не знайдено DISCORD_TOKEN!")
+    try:
+        asyncio.run(main())
+    except discord.LoginFailure:
+        print("❌ Помилка авторизації Discord: невірний DISCORD_TOKEN!", file=sys.stderr)
+        sys.exit(1)
+    except Exception as exc:
+        print(f"❌ Критична помилка запуску бота: {type(exc).__name__}: {exc}", file=sys.stderr)
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
