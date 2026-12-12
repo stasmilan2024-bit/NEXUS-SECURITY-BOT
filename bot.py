@@ -13,6 +13,7 @@ import discord
 from discord.ext import commands, tasks
 from discord import app_commands
 
+
 # --- ВЕБ-СЕРВЕР ДЛЯ RENDER ---
 def run_server():
     class SimpleHandler(BaseHTTPRequestHandler):
@@ -27,12 +28,14 @@ def run_server():
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"Bot is alive!")
-    
-    port = int(os.getenv('PORT', '10000'))
-    server = HTTPServer(('0.0.0.0', port), SimpleHandler)
+
+    port = int(os.getenv("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), SimpleHandler)
     server.serve_forever()
 
+
 threading.Thread(target=run_server, daemon=True).start()
+
 
 # --- ІНІЦІАЛІЗАЦІЯ БОТА ---
 intents = discord.Intents.default()
@@ -44,6 +47,7 @@ intents.voice_states = True
 intents.webhooks = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
+
 
 # --- ЗБЕРЕЖЕННЯ ТА ВІДНОВЛЕННЯ ДАНИХ (ХМАРНИЙ БЕКАП У DISCORD + JSON) ---
 DATA_FILE = "data.json"
@@ -57,6 +61,36 @@ user_levels = collections.defaultdict(lambda: 1)
 db_backup_message_id = None
 data_restored = False
 
+INACTIVITY_RESET_DAYS = 3
+user_last_activity = {}  # user_id -> timestamp (float)
+
+
+def exp_for_level(level: int) -> int:
+    """Повертає мінімальний сумарний EXP для досягнення заданого рівня (1..500)."""
+    if level <= 1:
+        return 0
+    capped = min(level, 500)
+    return sum(lvl * 150 for lvl in range(1, capped))
+
+
+def get_level_and_exp(exp_total):
+    level = 1
+    while level < 500:
+        exp_needed = level * 150
+        if exp_total >= exp_needed:
+            exp_total -= exp_needed
+            level += 1
+        else:
+            break
+
+    if level >= 500:
+        level = 500
+        exp_total = 500 * 150
+
+    current_level_exp_max = level * 150
+    return level, exp_total, current_level_exp_max
+
+
 def serialize_data_dict():
     return {
         "messages": {str(k): v for k, v in user_messages.items() if v > 0},
@@ -64,8 +98,9 @@ def serialize_data_dict():
         "coins": {str(k): v for k, v in user_coins.items() if v > 0},
         "exp": {str(k): v for k, v in user_exp.items() if v > 0},
         "levels": {str(k): v for k, v in user_levels.items() if v > 1},
-        "last_activity": {str(k): v for k, v in user_last_activity.items()}
+        "last_activity": {str(k): v for k, v in user_last_activity.items()},
     }
+
 
 def apply_data_dict(data: dict):
     for k, v in data.get("messages", {}).items():
@@ -87,21 +122,24 @@ def apply_data_dict(data: dict):
         uid = int(k)
         user_last_activity[uid] = max(user_last_activity.get(uid, 0.0), float(v))
 
+
 def load_data():
     if os.path.exists(DATA_FILE):
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 apply_data_dict(json.load(f))
-            print("💾 Дані завантажено з локального data.json!")
+            print("💾 Дані завантажено з локального data.json!", flush=True)
         except Exception as e:
-            print(f"Помилка читання data.json: {e}")
+            print(f"Помилка читання data.json: {e}", flush=True)
+
 
 def save_data():
     try:
         with open(DATA_FILE, "w", encoding="utf-8") as f:
             json.dump(serialize_data_dict(), f, ensure_ascii=False, indent=4)
     except Exception as e:
-        print(f"Помилка збереження у data.json: {e}")
+        print(f"Помилка збереження у data.json: {e}", flush=True)
+
 
 load_data()
 
@@ -116,24 +154,25 @@ last_daily_claim = {}
 voice_session_start = {}  # user_id -> timestamp (float)
 
 
-async def get_audit_entry(guild: discord.Guild, action: discord.AuditLogAction, target_id: int = None, max_age_seconds: float = 8.0):
+async def get_audit_entry(
+    guild: discord.Guild,
+    action: discord.AuditLogAction,
+    target_id: int = None,
+    max_age_seconds: float = 8.0,
+):
     """Отримує свіжий запис з журналу аудиту Discord, щоб точно визначити виконавця дії."""
     if not guild:
         return None
     try:
         now = datetime.now(timezone.utc)
-        async for entry in guild.audit_logs(limit=5, action=action):
+        async for entry in guild.audit_logs(limit=6, action=action):
             if (now - entry.created_at).total_seconds() > max_age_seconds:
                 continue
             if target_id is None or (entry.target and getattr(entry.target, "id", None) == target_id):
                 return entry
     except Exception as e:
-        print(f"Помилка читання журналу аудиту ({action}): {e}")
+        print(f"Помилка читання журналу аудиту ({action}): {e}", flush=True)
     return None
-
-
-INACTIVITY_RESET_DAYS = 3
-user_last_activity = {}  # user_id -> timestamp (float)
 
 
 def reset_user_activity(user_id: int):
@@ -156,7 +195,12 @@ async def check_inactive_users_reset():
         return
     now_ts = datetime.now(timezone.utc).timestamp()
     threshold_seconds = INACTIVITY_RESET_DAYS * 86400
-    tracked_ids = set(user_messages.keys()) | set(user_voice_seconds.keys()) | set(user_exp.keys()) | set(user_levels.keys())
+    tracked_ids = (
+        set(user_messages.keys())
+        | set(user_voice_seconds.keys())
+        | set(user_exp.keys())
+        | set(user_levels.keys())
+    )
     reset_any = False
 
     for uid in tracked_ids:
@@ -171,7 +215,6 @@ async def check_inactive_users_reset():
 
         last_ts = user_last_activity.get(uid)
         if last_ts is None:
-            # Якщо час останньої активності ще не зафіксовано, ставимо поточний момент
             user_last_activity[uid] = now_ts
             reset_any = True
         elif (now_ts - last_ts) >= threshold_seconds:
@@ -186,11 +229,11 @@ async def check_inactive_users_reset():
 # --- НАЛАШТУВАННЯ БЕЗПЕКИ ---
 MIN_ACCOUNT_AGE_DAYS = 7
 
-# Ролі, яким дозволено видавати будь-які ролі та редагувати права без блокування
 TRUSTED_ROLE_NAMES = {
     "власник",
     "заступник власника",
 }
+
 
 def is_trusted_role_manager(guild: discord.Guild, user: discord.User | discord.Member | None) -> bool:
     if not guild or not user or user.bot:
@@ -202,13 +245,14 @@ def is_trusted_role_manager(guild: discord.Guild, user: discord.User | discord.M
         return False
     return any(role.name.strip().lower() in TRUSTED_ROLE_NAMES for role in member.roles)
 
+
 # --- ID КАНАЛІВ ТА НАЛАШТУВАННЯ ---
 WELCOME_CHANNEL_ID = 1566880572029018203
-STATS_CHANNEL_ID = 1568373943138787349  
-RANK_CHANNEL_ID = 1405600879587098644      
-LOG_CHANNEL_ID = 1569067419740278936      
-ADMIN_QUESTIONS_CHANNEL_ID = 1570510766186958858  
-TICKET_PANEL_CHANNEL_ID = 1570511794190028960    
+STATS_CHANNEL_ID = 1568373943138787349
+RANK_CHANNEL_ID = 1405600879587098644
+LOG_CHANNEL_ID = 1569067419740278936
+ADMIN_QUESTIONS_CHANNEL_ID = 1570510766186958858
+TICKET_PANEL_CHANNEL_ID = 1570511794190028960
 
 CREATE_VOICE_CHANNEL_ID = 1405601386674130965
 PRIVATE_ROOMS_CATEGORY_ID = 1405600664704254103
@@ -216,35 +260,35 @@ PRIVATE_ROOMS_CATEGORY_ID = 1405600664704254103
 active_private_channels = {}
 
 # --- ПОСИЛАННЯ НА СОЦМЕРЕЖІ ---
-URL_SITE = "https://elite-rp.qniks.me"                     
-URL_FORUM = "http://eliterpforum.sytes.net/index.php"       
-URL_TG_CHANNEL = "🚧 В розробці"                            
-URL_TG_CHAT = "🚧 В розробці"                               
-URL_TG_BOT = "🚧 В розробці"                                
-URL_TIKTOK = "https://www.tiktok.com/@your_tiktok"          
-URL_INSTAGRAM = "https://www.instagram.com/your_instagram"  
+URL_SITE = "https://elite-rp.qniks.me"
+URL_FORUM = "http://eliterpforum.sytes.net/index.php"
+URL_TG_CHANNEL = "🚧 В розробці"
+URL_TG_CHAT = "🚧 В розробці"
+URL_TG_BOT = "🚧 В розробці"
+URL_TIKTOK = "https://www.tiktok.com/@your_tiktok"
+URL_INSTAGRAM = "https://www.instagram.com/your_instagram"
 
 # --- ID БАЗОВОЇ РОЛІ ГРАВЦЯ ТА РОЛЕЙ АКТИВНОСТІ ---
 ROLE_PLAYER_ELITE_RP_ID = 1405600603601764425  # Гравець ELITE RP
-ROLE_ACTIVE_ID = 1405600607427100854      
-ROLE_MASTER_ID = 1405600608576213002      
-ROLE_INCREDIBLE_ID = 1405600522010103949  
-ROLE_MOST_ACTIVE_ID = 1405600525826920568 
+ROLE_ACTIVE_ID = 1405600607427100854
+ROLE_MASTER_ID = 1405600608576213002
+ROLE_INCREDIBLE_ID = 1405600522010103949
+ROLE_MOST_ACTIVE_ID = 1405600525826920568
 
 SHOP_ITEMS = {
     "1": {"name": "🎖️ Роль 'Активний'", "price": 150, "role_id": ROLE_ACTIVE_ID},
     "2": {"name": "💬 Роль 'Майстер'", "price": 300, "role_id": ROLE_MASTER_ID},
     "3": {"name": "🔥 Роль 'Неймовірний'", "price": 500, "role_id": ROLE_INCREDIBLE_ID},
-    "4": {"name": "👑 Роль 'Найактивніший'", "price": 1000, "role_id": ROLE_MOST_ACTIVE_ID}
+    "4": {"name": "👑 Роль 'Найактивніший'", "price": 1000, "role_id": ROLE_MOST_ACTIVE_ID},
 }
 
 stats_message_id = None
 
 
 def parse_voice_time(text: str) -> int:
-    hours = re.search(r'(\d+)\s*год\.', text)
-    minutes = re.search(r'(\d+)\s*хв\.', text)
-    seconds = re.search(r'(\d+)\s*сек\.', text)
+    hours = re.search(r"(\d+)\s*год\.", text)
+    minutes = re.search(r"(\d+)\s*хв\.", text)
+    seconds = re.search(r"(\d+)\s*сек\.", text)
     total = 0
     if hours:
         total += int(hours.group(1)) * 3600
@@ -256,23 +300,23 @@ def parse_voice_time(text: str) -> int:
 
 
 async def restore_data_from_discord():
-    """Відновлює статистику після перезапуску Render із бекап-повідомлення та топу статистики."""
+    """Відновлює статистику після перезапуску із бекап-повідомлення та топу статистики."""
     global db_backup_message_id, stats_message_id, data_restored
 
     log_channel = bot.get_channel(LOG_CHANNEL_ID)
     if log_channel:
         try:
-            pins = await log_channel.pins()
+            pins = [msg async for msg in log_channel.pins()]
             for pin in pins:
                 if pin.author == bot.user and pin.content.startswith("📦 `ELITE_DB_BACKUP`"):
                     db_backup_message_id = pin.id
-                    match = re.search(r'```json\n(.*?)\n```', pin.content, re.DOTALL)
+                    match = re.search(r"```json\n(.*?)\n```", pin.content, re.DOTALL)
                     if match:
                         apply_data_dict(json.loads(match.group(1)))
-                        print("☁️ Повну базу даних відновлено з хмарного бекапу Discord!")
+                        print("☁️ Повну базу даних відновлено з хмарного бекапу Discord!", flush=True)
                     break
         except Exception as e:
-            print(f"Помилка читання бекапу з лог-каналу: {e}")
+            print(f"Помилка читання бекапу з лог-каналу: {e}", flush=True)
 
     stats_channel = bot.get_channel(STATS_CHANNEL_ID)
     if stats_channel:
@@ -285,22 +329,22 @@ async def restore_data_from_discord():
                         for field in emb.fields:
                             if "повідомленнями" in field.name:
                                 for line in field.value.splitlines():
-                                    m = re.search(r'<@!?(\d+)>.*?(\d+)\*\*\s*пов\.', line)
+                                    m = re.search(r"<@!?(\d+)>.*?(\d+)\*\*\s*пов\.", line)
                                     if m:
                                         uid, cnt = int(m.group(1)), int(m.group(2))
                                         user_messages[uid] = max(user_messages[uid], cnt)
                             elif "войсі" in field.name:
                                 for line in field.value.splitlines():
-                                    m = re.search(r'<@!?(\d+)>.*?\*\*(.*?)\*\*', line)
+                                    m = re.search(r"<@!?(\d+)>.*?\*\*(.*?)\*\*", line)
                                     if m:
                                         uid, v_str = int(m.group(1)), m.group(2)
                                         secs = parse_voice_time(v_str)
                                         if secs > 0:
                                             user_voice_seconds[uid] = max(user_voice_seconds[uid], secs)
-                        print("📊 Дані синхронізовано з повідомлення статистики!")
+                        print("📊 Дані синхронізовано з повідомлення статистики!", flush=True)
                         break
         except Exception as e:
-            print(f"Помилка парсингу статистики: {e}")
+            print(f"Помилка парсингу статистики: {e}", flush=True)
 
     for uid, lvl in list(user_levels.items()):
         min_exp = exp_for_level(lvl)
@@ -319,7 +363,7 @@ async def sync_cloud_backup():
     if not log_channel:
         return
 
-    payload = json.dumps(serialize_data_dict(), ensure_ascii=False, separators=(',', ':'))
+    payload = json.dumps(serialize_data_dict(), ensure_ascii=False, separators=(",", ":"))
     if len(payload) > 1900:
         return
 
@@ -337,7 +381,7 @@ async def sync_cloud_backup():
         await msg.pin()
         db_backup_message_id = msg.id
     except Exception as e:
-        print(f"Помилка хмарного бекапу: {e}")
+        print(f"Помилка хмарного бекапу: {e}", flush=True)
 
 
 def format_voice_time(total_seconds):
@@ -352,33 +396,6 @@ def format_voice_time(total_seconds):
         return f"{seconds} сек."
 
 
-
-def exp_for_level(level: int) -> int:
-    """Повертає мінімальний сумарний EXP для досягнення заданого рівня (1..500)."""
-    if level <= 1:
-        return 0
-    capped = min(level, 500)
-    return sum(lvl * 150 for lvl in range(1, capped))
-
-def get_level_and_exp(exp_total):
-    level = 1
-    while level < 500:
-        exp_needed = level * 150
-        if exp_total >= exp_needed:
-            exp_total -= exp_needed
-            level += 1
-        else:
-            break
-    
-    if level >= 500:
-        level = 500
-        exp_needed = 500 * 150
-        exp_total = exp_needed
-
-    current_level_exp_max = level * 150
-    return level, exp_total, current_level_exp_max
-
-
 async def check_and_update_level(member, guild):
     user_id = member.id
     min_required_exp = exp_for_level(user_levels[user_id])
@@ -386,7 +403,7 @@ async def check_and_update_level(member, guild):
         user_exp[user_id] = min_required_exp
     total_exp = user_exp[user_id]
     new_level, _, _ = get_level_and_exp(total_exp)
-    
+
     if new_level > user_levels[user_id]:
         user_levels[user_id] = new_level
         save_data()
@@ -396,12 +413,17 @@ async def check_and_update_level(member, guild):
             embed = discord.Embed(
                 title="🎉 Підвищення рівня!",
                 description=f"Вітаємо, {member.mention}! Ви досягли **{new_level} рівня** на сервері! 🌟",
-                color=discord.Color.gold()
+                color=discord.Color.gold(),
             )
             embed.set_thumbnail(url=member.display_avatar.url)
             await rank_channel.send(embed=embed, delete_after=120)
 
-        await send_log(guild, "Підвищення рівня", f"Користувач {member.mention} підвищив рівень до **{new_level}**.", discord.Color.gold())
+        await send_log(
+            guild,
+            "Підвищення рівня",
+            f"Користувач {member.mention} підвищив рівень до **{new_level}**.",
+            discord.Color.gold(),
+        )
 
 
 async def send_log(guild, title, description, color=discord.Color.blue(), ping_owner=False):
@@ -409,12 +431,17 @@ async def send_log(guild, title, description, color=discord.Color.blue(), ping_o
         return
     channel = guild.get_channel(LOG_CHANNEL_ID)
     if channel:
-        embed = discord.Embed(title=f"🛡️ ЛОГ ДІЙ | {title}", description=description, color=color, timestamp=datetime.now(timezone.utc))
+        embed = discord.Embed(
+            title=f"🛡️ ЛОГ ДІЙ | {title}",
+            description=description,
+            color=color,
+            timestamp=datetime.now(timezone.utc),
+        )
         content = guild.owner.mention if (ping_owner and guild.owner) else None
         try:
             await channel.send(content=content, embed=embed)
         except Exception as e:
-            print(f"Помилка відправки логу: {e}")
+            print(f"Помилка відправки логу: {e}", flush=True)
 
 
 async def punish_rogue_admin(guild, executor, reason):
@@ -432,10 +459,10 @@ async def punish_rogue_admin(guild, executor, reason):
             "🚨 CRITICAL SECURITY | Блокування адміністратора",
             f"**Порушник:** `{executor}` (`{executor.id}`)\n**Причина:** {reason}\n**Дія:** Усі ролі знято, акаунт заблоковано.",
             discord.Color.dark_red(),
-            ping_owner=True
+            ping_owner=True,
         )
     except Exception as e:
-        print(f"Помилка нейтралізації порушника: {e}")
+        print(f"Помилка нейтралізації порушника: {e}", flush=True)
 
 
 # --- 🎫 СИСТЕМА ЗВЕРНЕНЬ ТА ПІДТРИМКИ ---
@@ -446,7 +473,7 @@ class AdminReplyModal(discord.ui.Modal, title="Відповідь адмініс
         style=discord.TextStyle.paragraph,
         placeholder="Напишіть детальну відповідь на запитання...",
         required=True,
-        max_length=1000
+        max_length=1000,
     )
 
     def __init__(self, target_user_id: int, question_text: str):
@@ -460,7 +487,7 @@ class AdminReplyModal(discord.ui.Modal, title="Відповідь адмініс
         embed.add_field(
             name=f"✅ Відповідь від {interaction.user.display_name}:",
             value=self.reply_text.value,
-            inline=False
+            inline=False,
         )
         embed.set_footer(text="Статус: Відповідь надано")
 
@@ -473,20 +500,29 @@ class AdminReplyModal(discord.ui.Modal, title="Відповідь адмініс
                 dm_embed = discord.Embed(
                     title="📩 Відповідь на ваше звернення | ELITE RP",
                     description=f"**Ваше питання:**\n{self.question_text}\n\n**Відповідь адміністратора ({interaction.user.display_name}):**\n{self.reply_text.value}",
-                    color=discord.Color.green()
+                    color=discord.Color.green(),
                 )
                 await target_member.send(embed=dm_embed)
             except Exception:
                 pass
 
-        await send_log(interaction.guild, "Відповідь на тікет", f"Адміністратор {interaction.user.mention} відповів на звернення гравця <@{self.target_user_id}>.", discord.Color.green())
+        await send_log(
+            interaction.guild,
+            "Відповідь на тікет",
+            f"Адміністратор {interaction.user.mention} відповів на звернення гравця <@{self.target_user_id}>.",
+            discord.Color.green(),
+        )
 
 
 class AdminReplyView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="💬 Відповісти (Для Адміністрації)", style=discord.ButtonStyle.primary, custom_id="admin_reply_ticket_btn")
+    @discord.ui.button(
+        label="💬 Відповісти (Для Адміністрації)",
+        style=discord.ButtonStyle.primary,
+        custom_id="admin_reply_ticket_btn",
+    )
     async def reply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         perms = interaction.user.guild_permissions
         if not (perms.administrator or perms.manage_messages or perms.kick_members):
@@ -501,7 +537,7 @@ class AdminReplyView(discord.ui.View):
                 user_id = int(footer_text.split("ID:")[1].strip())
             except Exception:
                 pass
-        
+
         question_text = embed.description or ""
         await interaction.response.send_modal(AdminReplyModal(user_id, question_text))
 
@@ -512,7 +548,7 @@ class AskQuestionModal(discord.ui.Modal, title="Нове питання до а�
         style=discord.TextStyle.paragraph,
         placeholder="Напишіть тут ваше звернення...",
         required=True,
-        max_length=1000
+        max_length=1000,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -525,7 +561,7 @@ class AskQuestionModal(discord.ui.Modal, title="Нове питання до а�
             title=f"🎫 Звернення від {interaction.user.display_name}",
             description=f"**Питання:**\n{self.question.value}",
             color=discord.Color.orange(),
-            timestamp=datetime.now(timezone.utc)
+            timestamp=datetime.now(timezone.utc),
         )
         embed.set_thumbnail(url=interaction.user.display_avatar.url)
         embed.add_field(name="👤 Автор", value=interaction.user.mention, inline=True)
@@ -533,14 +569,23 @@ class AskQuestionModal(discord.ui.Modal, title="Нове питання до а�
 
         await admin_channel.send(embed=embed, view=AdminReplyView())
         await interaction.response.send_message("✅ Ваше питання успішно надіслано адміністрації!", ephemeral=True)
-        await send_log(interaction.guild, "Нове звернення", f"Користувач {interaction.user.mention} залишив питання для адміністрації.", discord.Color.orange())
+        await send_log(
+            interaction.guild,
+            "Нове звернення",
+            f"Користувач {interaction.user.mention} залишив питання для адміністрації.",
+            discord.Color.orange(),
+        )
 
 
 class TicketPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="🎟️ Задати питання", style=discord.ButtonStyle.success, custom_id="ask_ticket_btn")
+    @discord.ui.button(
+        label="🎟️ Задати питання",
+        style=discord.ButtonStyle.success,
+        custom_id="ask_ticket_btn",
+    )
     async def ask_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(AskQuestionModal())
 
@@ -552,22 +597,25 @@ async def setup_ticket_panel():
 
     embed = discord.Embed(
         title="🎫 ПІДТРИМКА ТА ЗВЕРНЕННЯ | ELITE RP",
-        description="Маєте запитання до адміністрації або потрібна допомога?\nНатисніть кнопку **«Задати питання»** нижче, заповніть форму, і ваше звернення надійде адміністраторам.",
-        color=discord.Color.gold()
+        description=(
+            "Маєте запитання до адміністрації або потрібна допомога?\n"
+            "Натисніть кнопку **«Задати питання»** нижче, заповніть форму, і ваше звернення надійде адміністраторам."
+        ),
+        color=discord.Color.gold(),
     )
     embed.set_footer(text="ELITE RP | Панель звернень")
 
     try:
-        pins = await panel_channel.pins()
+        pins = [pin async for pin in panel_channel.pins()]
         for pin in pins:
             if pin.author == bot.user and pin.embeds and "ПІДТРИМКА ТА ЗВЕРНЕННЯ" in (pin.embeds[0].title or ""):
                 await pin.edit(embed=embed, view=TicketPanelView())
                 return
-        
+
         msg = await panel_channel.send(embed=embed, view=TicketPanelView())
         await msg.pin()
     except Exception as e:
-        print(f"Помилка закріплення панелі звернень: {e}")
+        print(f"Помилка закріплення панелі звернень: {e}", flush=True)
 
 
 # --- 🛡️ ЖОРСТКИЙ ANTI-BOT ТА ANTI-TWINK ЩИТ (ВХІД НА СЕРВЕР) ---
@@ -587,11 +635,13 @@ async def on_member_join(member: discord.Member):
                             await member.ban(reason="Anti-Bot: Сторонніх ботів заборонено!")
                         except Exception:
                             pass
-                        
+
                         try:
                             rogue_admin = guild.get_member(entry.user.id)
                             if rogue_admin:
-                                roles_to_remove = [r for r in rogue_admin.roles if r != guild.default_role and r.is_assignable()]
+                                roles_to_remove = [
+                                    r for r in rogue_admin.roles if r != guild.default_role and r.is_assignable()
+                                ]
                                 if roles_to_remove:
                                     await rogue_admin.remove_roles(*roles_to_remove, reason="Додав стороннього бота")
                                 await guild.ban(rogue_admin, reason="Додав стороннього бота на сервер")
@@ -603,14 +653,14 @@ async def on_member_join(member: discord.Member):
                             "🚨 ANTI-BOT ЗАХИСТ",
                             f"**Чужий бот:** {member.mention} (`{member.id}`)\n**Кого задіяли:** <@{entry.user.id}>\n**Дія:** Обох миттєво заблоковано!",
                             discord.Color.dark_red(),
-                            ping_owner=True
+                            ping_owner=True,
                         )
                         return
                     else:
                         is_trusted_action = True
                         break
         except Exception as e:
-            print(f"Помилка перевірки аудит-логів бота: {e}")
+            print(f"Помилка перевірки аудит-логів бота: {e}", flush=True)
 
         if not is_trusted_action:
             try:
@@ -635,26 +685,25 @@ async def on_member_join(member: discord.Member):
                 guild,
                 "🕵️ Anti-Twink Блокування",
                 f"Користувача `{member}` (`{member.id}`) не допущено на сервер.\n**Вік акаунта:** {days_old} дн. (поріг: {MIN_ACCOUNT_AGE_DAYS} дн.)",
-                discord.Color.orange()
+                discord.Color.orange(),
             )
         except Exception as e:
-            print(f"Помилка Anti-Twink: {e}")
+            print(f"Помилка Anti-Twink: {e}", flush=True)
         return
 
-    # Видаємо ТІЛЬКИ базову роль "Гравець ELITE RP" (старі ролі після виходу не повертаються)
     base_role = guild.get_role(ROLE_PLAYER_ELITE_RP_ID)
     if base_role:
         try:
             await member.add_roles(base_role, reason="Автовидача базової ролі Гравець ELITE RP при вході")
         except Exception as e:
-            print(f"Помилка видачі ролі Гравець ELITE RP: {e}")
+            print(f"Помилка видачі ролі Гравець ELITE RP: {e}", flush=True)
 
     channel = guild.get_channel(WELCOME_CHANNEL_ID)
     if channel:
         embed = discord.Embed(
             title=f"Вітаємо на ELITE RP, {member.name}! 👋",
             description=f"Привіт, {member.mention}!\n\n**Раді бачити тебе на нашому сервері!** 🎉",
-            color=discord.Color.blue()
+            color=discord.Color.blue(),
         )
         embed.set_thumbnail(url=member.display_avatar.url)
         await channel.send(embed=embed)
@@ -662,7 +711,7 @@ async def on_member_join(member: discord.Member):
         guild,
         "Новий учасник",
         f"Користувач {member.mention} (`{member.name}`) пройшов перевірку безпеки, приєднався та отримав тільки роль **{base_role.name if base_role else 'Гравець ELITE RP'}**.",
-        discord.Color.green()
+        discord.Color.green(),
     )
 
 
@@ -677,7 +726,7 @@ async def on_guild_role_create(role: discord.Role):
         guild,
         "➕ Створення ролі",
         f"**Роль:** {role.mention} (`{role.name}` | ID: `{role.id}`)\n**Хто створив:** {executor_txt}",
-        discord.Color.green()
+        discord.Color.green(),
     )
 
 
@@ -690,7 +739,7 @@ async def on_guild_role_update(before: discord.Role, after: discord.Role):
         after.permissions.manage_roles,
         after.permissions.ban_members,
         after.permissions.manage_webhooks,
-        after.permissions.manage_channels
+        after.permissions.manage_channels,
     ]
     before_dangerous = [
         before.permissions.administrator,
@@ -698,7 +747,7 @@ async def on_guild_role_update(before: discord.Role, after: discord.Role):
         before.permissions.manage_roles,
         before.permissions.ban_members,
         before.permissions.manage_webhooks,
-        before.permissions.manage_channels
+        before.permissions.manage_channels,
     ]
 
     entry = await get_audit_entry(guild, discord.AuditLogAction.role_update, after.id)
@@ -736,7 +785,7 @@ async def on_guild_role_update(before: discord.Role, after: discord.Role):
             guild,
             "⚙️ Зміна ролі",
             f"**Роль:** {after.mention} (`{after.name}`)\n**Хто змінив:** {executor_txt}\n" + "\n".join(changes),
-            discord.Color.gold()
+            discord.Color.gold(),
         )
 
 
@@ -767,15 +816,15 @@ async def on_member_update(before: discord.Member, after: discord.Member):
                 guild,
                 "🎖️ Видача ролі",
                 f"**Хто видав:** {executor_txt}\n**Кому видано:** {after.mention} (`{after}`)\n**Яку роль видано:** {role.mention} (`{role.name}`)",
-                discord.Color.green()
+                discord.Color.green(),
             )
-        
+
         for role in removed_roles:
             await send_log(
                 guild,
                 "🔻 Зняття ролі",
                 f"**Хто зняв:** {executor_txt}\n**З кого знято:** {after.mention} (`{after}`)\n**Яку роль знято:** {role.mention} (`{role.name}`)",
-                discord.Color.red()
+                discord.Color.red(),
             )
 
     if before.nick != after.nick:
@@ -787,7 +836,7 @@ async def on_member_update(before: discord.Member, after: discord.Member):
             guild,
             "✏️ Зміна нікнейма",
             f"**Гравець:** {after.mention} (`{after}`)\n**Хто змінив:** {executor_txt}\n**Старий нік:** `{old_nick}`\n**Новий нік:** `{new_nick}`",
-            discord.Color.purple()
+            discord.Color.purple(),
         )
 
     if before.timed_out_until != after.timed_out_until:
@@ -800,14 +849,14 @@ async def on_member_update(before: discord.Member, after: discord.Member):
                 guild,
                 "🔇 Видача ізоляції (Timeout)",
                 f"**Кому:** {after.mention} (`{after}`)\n**Хто видав:** {executor_txt}\n**До:** <t:{until_ts}:F>\n**Причина:** {reason_txt}",
-                discord.Color.red()
+                discord.Color.red(),
             )
         else:
             await send_log(
                 guild,
                 "🔊 Зняття ізоляції (Timeout)",
                 f"**З кого:** {after.mention} (`{after}`)\n**Хто зняв:** {executor_txt}",
-                discord.Color.green()
+                discord.Color.green(),
             )
 
 
@@ -828,11 +877,44 @@ async def on_webhooks_update(channel):
 
 # --- СИСТЕМА ЛОГУВАННЯ ТА ВОЙСІВ ---
 
+async def resolve_message_deleter(message: discord.Message) -> str:
+    """Визначає через Audit Log, хто видалив повідомлення (модератор/адмін чи сам автор)."""
+    if not message.guild or not message.author:
+        return "Невідомо"
+
+    # Невелика затримка, щоб Discord встиг записати подію в Audit Log
+    await asyncio.sleep(1.2)
+
+    try:
+        now = datetime.now(timezone.utc)
+        async for entry in message.guild.audit_logs(limit=6, action=discord.AuditLogAction.message_delete):
+            if (now - entry.created_at).total_seconds() > 10:
+                continue
+
+            same_author = entry.target and entry.target.id == message.author.id
+            same_channel = (
+                entry.extra
+                and getattr(entry.extra, "channel", None)
+                and entry.extra.channel.id == message.channel.id
+            )
+
+            if same_author and same_channel and entry.user:
+                if entry.user.id == message.author.id:
+                    return f"{entry.user.mention} (сам автор)"
+                return f"{entry.user.mention} (`{entry.user}`)"
+    except discord.Forbidden:
+        return "Немає права View Audit Log"
+    except Exception as e:
+        print(f"Помилка перевірки Audit Log при видаленні повідомлення: {e}", flush=True)
+
+    return f"{message.author.mention} (ймовірно, сам автор)"
+
+
 @bot.event
 async def on_message_delete(message):
     if message.author.bot or message.guild is None:
         return
-    
+
     if message.content.startswith("!") or message.content.startswith("/"):
         return
 
@@ -841,8 +923,14 @@ async def on_message_delete(message):
         user_messages[author_id] -= 1
         save_data()
 
+    deleter_txt = await resolve_message_deleter(message)
     content = message.content if message.content else "*[Медіафайл / Вкладення]*"
-    desc = f"**Автор:** {message.author.mention}\n**Канал:** {message.channel.mention}\n**Повідомлення:** {content}"
+    desc = (
+        f"**Автор:** {message.author.mention}\n"
+        f"**Видалив:** {deleter_txt}\n"
+        f"**Канал:** {message.channel.mention}\n"
+        f"**Повідомлення:** {content}"
+    )
     await send_log(message.guild, "Видалення повідомлення", desc, discord.Color.orange())
 
 
@@ -857,18 +945,22 @@ async def on_voice_state_update(member, before, after):
     if after.channel and after.channel.id == CREATE_VOICE_CHANNEL_ID:
         category = guild.get_channel(PRIVATE_ROOMS_CATEGORY_ID)
         cat_obj = category if isinstance(category, discord.CategoryChannel) else None
-        
+
         room_name = f"🔊 | Кімната {member.name}"
         try:
             new_channel = await guild.create_voice_channel(name=room_name, category=cat_obj)
             await new_channel.set_permissions(member, manage_channels=True, move_members=True, connect=True)
             await member.move_to(new_channel)
             active_private_channels[new_channel.id] = member.id
-            await send_log(guild, "Створення кімнати", f"Користувач {member.mention} створив приватний войс: **{room_name}**", discord.Color.green())
+            await send_log(
+                guild,
+                "Створення кімнати",
+                f"Користувач {member.mention} створив приватний войс: **{room_name}**",
+                discord.Color.green(),
+            )
         except Exception as e:
-            print(f"Помилка створення приватної кімнати: {e}")
+            print(f"Помилка створення приватної кімнати: {e}", flush=True)
 
-    # Підвищена чутливість на всі зміни у голосових каналах
     if before.channel != after.channel:
         if before.channel is None and after.channel is not None:
             voice_session_start[member.id] = now_ts
@@ -877,7 +969,7 @@ async def on_voice_state_update(member, before, after):
                 guild,
                 "🎙️ Вхід у войс",
                 f"**Гравець:** {member.mention} (`{member}`)\n**Канал:** {after.channel.mention} (`{after.channel.name}`)\n**Учасників у каналі:** `{members_count}`",
-                discord.Color.green()
+                discord.Color.green(),
             )
         elif before.channel is not None and after.channel is None:
             start_ts = voice_session_start.pop(member.id, None)
@@ -890,7 +982,7 @@ async def on_voice_state_update(member, before, after):
                 guild,
                 "📴 Вихід з войсу",
                 f"**Гравець:** {member.mention} (`{member}`)\n**Канал:** {before.channel.mention} (`{before.channel.name}`)\n**Час у войсі за сесію:** `{duration_txt}`{extra_disc}",
-                discord.Color.red()
+                discord.Color.red(),
             )
         elif before.channel is not None and after.channel is not None:
             move_entry = await get_audit_entry(guild, discord.AuditLogAction.member_move, max_age_seconds=5.0)
@@ -901,10 +993,9 @@ async def on_voice_state_update(member, before, after):
                 guild,
                 "🔀 Переміщення у войсі",
                 f"**Гравець:** {member.mention} (`{member}`)\n**З каналу:** {before.channel.mention} (`{before.channel.name}`)\n**У канал:** {after.channel.mention} (`{after.channel.name}`){mover_txt}",
-                discord.Color.blue()
+                discord.Color.blue(),
             )
     else:
-        # Фіксація дій всередині голосового каналу (мікрофон, звук, стрім, камера, серверний мут)
         ch_mention = after.channel.mention if after.channel else "Невідомо"
         voice_events = []
 
@@ -935,7 +1026,7 @@ async def on_voice_state_update(member, before, after):
                 guild,
                 "🎚️ Активність у войсі",
                 f"**Гравець:** {member.mention} (`{member}`)\n**Канал:** {ch_mention}\n" + "\n".join(voice_events),
-                discord.Color.blurple()
+                discord.Color.blurple(),
             )
 
     if before.channel and before.channel.id in active_private_channels:
@@ -945,9 +1036,14 @@ async def on_voice_state_update(member, before, after):
                 ch_id = before.channel.id
                 await before.channel.delete()
                 active_private_channels.pop(ch_id, None)
-                await send_log(before.guild, "Видалення кімнати", f"Порожню приватну кімнату **{ch_name}** було автоматично видалено.", discord.Color.orange())
+                await send_log(
+                    before.guild,
+                    "Видалення кімнати",
+                    f"Порожню приватну кімнату **{ch_name}** було автоматично видалено.",
+                    discord.Color.orange(),
+                )
             except Exception as e:
-                print(f"Помилка видалення приватної кімнати: {e}")
+                print(f"Помилка видалення приватної кімнати: {e}", flush=True)
 
 
 # --- 🔊 КОМАНДИ КЕРУВАННЯ ПРИВАТНИМИ КІМНАТАМИ ---
@@ -962,7 +1058,9 @@ def is_room_owner():
             await ctx.send("❌ Ви не є власником цієї приватної кімнати!", delete_after=5)
             return False
         return True
+
     return commands.check(predicate)
+
 
 @bot.command(name="lock", aliases=["закрити"])
 @is_room_owner()
@@ -975,6 +1073,7 @@ async def lock_room(ctx):
     await channel.set_permissions(ctx.guild.default_role, connect=False)
     await ctx.send(f"🔒 {ctx.author.mention} закрив кімнату **{channel.name}** для входу!", delete_after=10)
 
+
 @bot.command(name="unlock", aliases=["відкрити"])
 @is_room_owner()
 async def unlock_room(ctx):
@@ -985,6 +1084,7 @@ async def unlock_room(ctx):
     channel = ctx.author.voice.channel
     await channel.set_permissions(ctx.guild.default_role, connect=None)
     await ctx.send(f"🔓 {ctx.author.mention} відкрив кімнату **{channel.name}**!", delete_after=10)
+
 
 @bot.command(name="rename", aliases=["назва"])
 @is_room_owner()
@@ -1001,6 +1101,7 @@ async def rename_room(ctx, *, new_name: str = None):
     await channel.edit(name=formatted_name)
     await ctx.send(f"✏️ Назву кімнати змінено на **{formatted_name}**!", delete_after=10)
 
+
 @bot.command(name="limit", aliases=["ліміт"])
 @is_room_owner()
 async def limit_room(ctx, limit: int = None):
@@ -1013,8 +1114,9 @@ async def limit_room(ctx, limit: int = None):
         return
     channel = ctx.author.voice.channel
     await channel.edit(user_limit=limit)
-    txt = f"без обмежень" if limit == 0 else f"{limit} осіб"
+    txt = "без обмежень" if limit == 0 else f"{limit} осіб"
     await ctx.send(f"👥 Встановлено ліміт кімнати: **{txt}**!", delete_after=10)
+
 
 @bot.command(name="vkick", aliases=["вкік"])
 @is_room_owner()
@@ -1035,7 +1137,6 @@ async def vkick_room(ctx, member: discord.Member = None):
         await ctx.send("❌ Цього гравця немає у вашій кімнаті!", delete_after=5)
 
 
-
 # --- ФОНОВІ ЗАДАЧІ ---
 @tasks.loop(seconds=1)
 async def voice_counter_loop():
@@ -1051,6 +1152,7 @@ async def voice_counter_loop():
                 if user_voice_seconds[member.id] % 300 == 0:
                     user_coins[member.id] += 5
 
+
 @tasks.loop(minutes=1)
 async def activity_loop():
     global stats_message_id
@@ -1065,15 +1167,17 @@ async def activity_loop():
         embed = discord.Embed(
             title="📊 Статистика активності гравців ELITE RP",
             description="Це повідомлення автоматично оновлюється в реальному часі.",
-            color=discord.Color.blue()
+            color=discord.Color.blue(),
         )
-        
+
         top_msg = sorted(user_messages.items(), key=lambda x: x[1], reverse=True)[:5]
         msg_text = "\n".join([f"**{idx}.** <@{uid}> — **{count}** пов." for idx, (uid, count) in enumerate(top_msg, 1)])
         embed.add_field(name="💬 Топ за повідомленнями", value=msg_text if msg_text else "Поки немає даних", inline=False)
 
         top_voice = sorted(user_voice_seconds.items(), key=lambda x: x[1], reverse=True)[:5]
-        voice_text = "\n".join([f"**{idx}.** <@{uid}> — **{format_voice_time(secs)}**" for idx, (uid, secs) in enumerate(top_voice, 1)])
+        voice_text = "\n".join(
+            [f"**{idx}.** <@{uid}> — **{format_voice_time(secs)}**" for idx, (uid, secs) in enumerate(top_voice, 1)]
+        )
         embed.add_field(name="🎙️ Топ за часом у войсі", value=voice_text if voice_text else "Поки немає даних", inline=False)
         embed.set_footer(text=f"Останнє оновлення: {poland_time.strftime('%H:%M:%S')}")
 
@@ -1095,7 +1199,7 @@ async def activity_loop():
                     msg = await stats_channel.send(embed=embed)
                     stats_message_id = msg.id
         except Exception as e:
-            print(f"Помилка оновлення статистики: {e}")
+            print(f"Помилка оновлення статистики: {e}", flush=True)
 
 
 @tasks.loop(minutes=5)
@@ -1112,7 +1216,7 @@ async def weekly_report_loop():
             embed = discord.Embed(
                 title="🏆 ПІДСУМКОВИЙ ТИЖНЕВИЙ ЗВІТ АКТИВНОСТІ",
                 description="Офіційні підсумки активності за тиждень.",
-                color=discord.Color.gold()
+                color=discord.Color.gold(),
             )
             await stats_channel.send(embed=embed)
 
@@ -1121,47 +1225,41 @@ async def weekly_report_loop():
 async def before_activity_loop():
     await bot.wait_until_ready()
 
+
 @voice_counter_loop.before_loop
 async def before_voice_loop():
     await bot.wait_until_ready()
 
+
 @cloud_backup_loop.before_loop
 async def before_backup_loop():
     await bot.wait_until_ready()
+
 
 @weekly_report_loop.before_loop
 async def before_weekly_loop():
     await bot.wait_until_ready()
 
 
+_views_registered = False
+
+
 @bot.event
 async def on_ready():
-    print(f'Бот увійшов як {bot.user} і працює успішно!')
-    await bot.change_presence(activity=None)
-    # Безпечне оновлення опису/біографії (якщо Cloudflare повертає 403/HTML — не валимо роботу бота)
+    global _views_registered
+    print(f"Бот увійшов як {bot.user} і працює успішно!", flush=True)
     try:
-        await asyncio.wait_for(
-            bot.http.request(
-                discord.http.Route("PATCH", "/applications/@me"),
-                json={"description": ""}
-            ),
-            timeout=10.0,
-        )
+        await bot.change_presence(activity=None)
     except Exception as e:
-        print(f"⚠️ Пропущено оновлення /applications/@me: {type(e).__name__}: {e}", file=sys.stderr)
-    try:
-        await asyncio.wait_for(
-            bot.http.request(
-                discord.http.Route("PATCH", "/users/@me"),
-                json={"bio": ""}
-            ),
-            timeout=10.0,
-        )
-    except Exception as e:
-        print(f"⚠️ Пропущено оновлення /users/@me: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"⚠️ Помилка оновлення статусу: {e}", flush=True)
+
     await restore_data_from_discord()
-    bot.add_view(TicketPanelView())
-    bot.add_view(AdminReplyView())
+
+    if not _views_registered:
+        bot.add_view(TicketPanelView())
+        bot.add_view(AdminReplyView())
+        _views_registered = True
+
     await setup_ticket_panel()
 
     if not voice_counter_loop.is_running():
@@ -1172,11 +1270,12 @@ async def on_ready():
         cloud_backup_loop.start()
     if not weekly_report_loop.is_running():
         weekly_report_loop.start()
+
     try:
         synced = await bot.tree.sync()
-        print(f'Синхронізовано слеш-команд: {len(synced)}')
+        print(f"Синхронізовано слеш-команд: {len(synced)}", flush=True)
     except Exception as e:
-        print(f'Помилка синхронізації: {e}')
+        print(f"Помилка синхронізації: {e}", flush=True)
 
 
 # --- 🧠 ПОВЕДІНКОВИЙ СКАНЕР СПАМУ ТА ФІШИНГУ ---
@@ -1211,13 +1310,14 @@ async def on_message(message):
             "сигналы", "сигнали", "трейдинг", "trading", "бінарні опціони", "бинарные опционы",
             "переходи в тг", "переходь в тг", "наш телеграм", "наш канал", "пиши в лс", "пишіть в пп",
             "продам вирты", "продам вірти", "продажа аккаунтов", "продаж акаунтів",
-            "купить вирты", "купити вірти", "буст аккаунтов", "читы", "чіти", "aimbot", "wallhack"
+            "купить вирты", "купити вірти", "буст аккаунтов", "читы", "чіти", "aimbot", "wallhack",
         ]
         has_scam_or_ad = any(word in combined_text for word in scam_and_ad_keywords)
         has_mass_mentions = len(message.mentions) >= 4
 
-        # Перевірка на приховані домени без http/www (наприклад: site.com, play.bet, server.ru, promo.ua)
-        hidden_domain_pattern = r'(?<![\w@])(?:[a-z0-9-]+\.)+(?:com|net|org|ru|ua|su|io|gg|me|xyz|top|site|online|club|win|bet|casino|vip|pro|info|biz|cc|tv|store|shop|app|fun)(?:/[^\s]*)?'
+        hidden_domain_pattern = (
+            r"(?<![\w@])(?:[a-z0-9-]+\.)+(?:com|net|org|ru|ua|su|io|gg|me|xyz|top|site|online|club|win|bet|casino|vip|pro|info|biz|cc|tv|store|shop|app|fun)(?:/[^\s]*)?"
+        )
         has_hidden_domain = bool(re.search(hidden_domain_pattern, content_lower))
 
         if has_scam_or_ad or has_mass_mentions or has_hidden_domain:
@@ -1230,36 +1330,40 @@ async def on_message(message):
                     "🚨 Anti-Scam / Реклама / Казино",
                     f"Користувач {message.author.mention} спробував надіслати рекламу, казино, фішинг або масовий тег.\n**Повідомлення:** `{message.content[:300]}`\n**Дія:** Повідомлення видалено, видано ізоляцію на **24 години**.",
                     discord.Color.dark_red(),
-                    ping_owner=True
+                    ping_owner=True,
                 )
             except Exception as e:
-                print(f"Помилка Anti-Scam/Реклама: {e}")
+                print(f"Помилка Anti-Scam/Реклама: {e}", flush=True)
             return
 
-        # Заборона надсилання фото, відео та інших вкладень звичайним гравцям (захист від банерів реклами та казино)
         if message.attachments:
             try:
                 await message.delete()
                 await message.channel.send(
-                    f'🚫 {message.author.mention}, надсилання фото та медіафайлів гравцям заборонено!',
-                    delete_after=5
+                    f"🚫 {message.author.mention}, надсилання фото та медіафайлів гравцям заборонено!",
+                    delete_after=5,
                 )
                 await send_log(
                     message.guild,
                     "Блокування фото / медіафайлу",
                     f"Користувач {message.author.mention} спробував надіслати вкладення у {message.channel.mention} (видалено).",
-                    discord.Color.orange()
+                    discord.Color.orange(),
                 )
             except Exception as e:
-                print(f"Помилка видалення вкладення: {e}")
+                print(f"Помилка видалення вкладення: {e}", flush=True)
             return
 
-        url_pattern = r'(https?://[^\s]+|www\.[^\s]+|discord\.gg/[^\s]+)'
+        url_pattern = r"(https?://[^\s]+|www\.[^\s]+|discord\.gg/[^\s]+)"
         if re.search(url_pattern, message.content):
             try:
                 await message.delete()
-                await message.channel.send(f'{message.author.mention}, посилання заборонені!', delete_after=5)
-                await send_log(message.guild, "Заборонене посилання", f"Користувач {message.author.mention} надіслав посилання в канал {message.channel.mention} (видалено).", discord.Color.orange())
+                await message.channel.send(f"{message.author.mention}, посилання заборонені!", delete_after=5)
+                await send_log(
+                    message.guild,
+                    "Заборонене посилання",
+                    f"Користувач {message.author.mention} надіслав посилання в канал {message.channel.mention} (видалено).",
+                    discord.Color.orange(),
+                )
             except Exception:
                 pass
             return
@@ -1268,7 +1372,7 @@ async def on_message(message):
     user_exp[author_id] += 15
     touch_user_activity(author_id)
     await check_and_update_level(message.author, message.guild)
-    
+
     earned_ec = 1
     if message.attachments:
         earned_ec += 3
@@ -1303,17 +1407,27 @@ async def on_message(message):
                 admin_spam_warnings[author_id] = 1
                 try:
                     await message.author.timeout(timedelta(minutes=10), reason="Спам у чаті")
-                    await message.channel.send(f'🔇 {message.author.mention} отримав мут на 10 хвилин за спам!', delete_after=8)
-                    await send_log(message.guild, "Мут за спам", f"Користувач {message.author.mention} отримав мут на 10 хв за спам.", discord.Color.red())
+                    await message.channel.send(f"🔇 {message.author.mention} отримав мут на 10 хвилин за спам!", delete_after=8)
+                    await send_log(
+                        message.guild,
+                        "Мут за спам",
+                        f"Користувач {message.author.mention} отримав мут на 10 хв за спам.",
+                        discord.Color.red(),
+                    )
                 except Exception as e:
-                    print(f"Помилка муту: {e}")
+                    print(f"Помилка муту: {e}", flush=True)
             else:
                 try:
                     await message.guild.ban(message.author, reason="Повторний спам")
-                    await message.channel.send(f'🔨 {message.author.mention} забанений за повторний спам!', delete_after=10)
-                    await send_log(message.guild, "Бан за спам", f"Користувач {message.author.mention} забанений за повторний спам.", discord.Color.dark_red())
+                    await message.channel.send(f"🔨 {message.author.mention} забанений за повторний спам!", delete_after=10)
+                    await send_log(
+                        message.guild,
+                        "Бан за спам",
+                        f"Користувач {message.author.mention} забанений за повторний спам.",
+                        discord.Color.dark_red(),
+                    )
                 except Exception as e:
-                    print(f"Помилка бану: {e}")
+                    print(f"Помилка бану: {e}", flush=True)
 
 
 # --- ОСНОВНІ КОМАНДИ ---
@@ -1335,9 +1449,18 @@ async def give_coins(ctx, member: discord.Member = None, amount: int = 0):
     user_coins[member.id] += amount
     save_data()
     await sync_cloud_backup()
-    embed = discord.Embed(title="💳 Нарахування EC", description=f"👑 {ctx.author.mention} нарахував **+{amount}** EC для {member.mention}!", color=discord.Color.gold())
+    embed = discord.Embed(
+        title="💳 Нарахування EC",
+        description=f"👑 {ctx.author.mention} нарахував **+{amount}** EC для {member.mention}!",
+        color=discord.Color.gold(),
+    )
     await ctx.send(embed=embed, delete_after=60)
-    await send_log(ctx.guild, "Видача валюти", f"{ctx.author.mention} нарахував {amount} EC для {member.mention}.", discord.Color.gold())
+    await send_log(
+        ctx.guild,
+        "Видача валюти",
+        f"{ctx.author.mention} нарахував {amount} EC для {member.mention}.",
+        discord.Color.gold(),
+    )
 
 
 @bot.command(name="ранг")
@@ -1371,10 +1494,10 @@ async def text_rank(ctx):
     embed.set_thumbnail(url=ctx.author.display_avatar.url)
     embed.add_field(name="⭐ Рівень", value=f"**{level}** / 500", inline=True)
     embed.add_field(name="📈 Досвід (EXP)", value=f"**{current_exp}** / **{max_exp}**", inline=True)
-    embed.add_field(name="📊 Шкала прогресу", value=f"`{bar}` ({int((current_exp/max_exp)*100)}%)", inline=False)
+    embed.add_field(name="📊 Шкала прогресу", value=f"`{bar}` ({int((current_exp / max_exp) * 100)}%)", inline=False)
     embed.add_field(name="💵 Баланс балів", value=f"**{user_coins[user_id]}** EC", inline=False)
     embed.set_footer(text="ELITE RP | Система рівнів та активності")
-    
+
     await ctx.send(content=f"🕒 <t:{int(datetime.now(timezone.utc).timestamp())}:T>", embed=embed, delete_after=60)
 
 
@@ -1401,8 +1524,12 @@ async def get_daily_bonus(ctx):
     user_coins[user_id] += reward
     last_daily_claim[user_id] = now
     save_data()
-    
-    embed = discord.Embed(title="🎁 Щоденний бонус", description=f"{ctx.author.mention}, вам зараховано **+{reward}** EC!", color=discord.Color.gold())
+
+    embed = discord.Embed(
+        title="🎁 Щоденний бонус",
+        description=f"{ctx.author.mention}, вам зараховано **+{reward}** EC!",
+        color=discord.Color.gold(),
+    )
     await ctx.send(embed=embed, delete_after=60)
 
 
@@ -1428,7 +1555,11 @@ async def duel_coins(ctx, opponent: discord.Member = None, bet: int = 0):
     user_coins[loser.id] -= bet
     save_data()
 
-    embed = discord.Embed(title="🎲 Дуель", description=f"🏆 Переможець дуелі: {winner.mention} і забирає **+{bet}** EC!", color=discord.Color.purple())
+    embed = discord.Embed(
+        title="🎲 Дуель",
+        description=f"🏆 Переможець дуелі: {winner.mention} і забирає **+{bet}** EC!",
+        color=discord.Color.purple(),
+    )
     await ctx.send(embed=embed, delete_after=60)
 
 
@@ -1442,11 +1573,11 @@ async def view_shop(ctx):
     embed = discord.Embed(
         title="🛒 Магазин Ролей Discord | ELITE RP",
         description="Напишіть `!купити [номер]`, щоб отримати роль:",
-        color=discord.Color.green()
+        color=discord.Color.green(),
     )
     for item_id, info in SHOP_ITEMS.items():
         embed.add_field(name=f"Товар #{item_id}: {info['name']}", value=f"💵 Ціна: **{info['price']}** EC", inline=False)
-    
+
     embed.set_footer(text=f"Ваш баланс: {user_coins[ctx.author.id]} EC")
     await ctx.send(embed=embed, delete_after=60)
 
@@ -1479,9 +1610,14 @@ async def buy_item(ctx, item_id: str = None):
     await ctx.author.add_roles(role)
     save_data()
     await sync_cloud_backup()
-    
+
     await ctx.send(f"🎉 {ctx.author.mention}, ви успішно купили роль **{item['name']}**!", delete_after=60)
-    await send_log(ctx.guild, "Покупка в магазині", f"Користувач {ctx.author.mention} купив роль **{item['name']}**.", discord.Color.blue())
+    await send_log(
+        ctx.guild,
+        "Покупка в магазині",
+        f"Користувач {ctx.author.mention} купив роль **{item['name']}**.",
+        discord.Color.blue(),
+    )
 
 
 @bot.command(name="сервер")
@@ -1501,16 +1637,18 @@ async def send_social_links(target):
     embed = discord.Embed(
         title="🌐 СОЦІАЛЬНІ МЕРЕЖІ | ELITE RP",
         description=f"🔷 **Сайт:** {URL_SITE}\n🔷 **Форум:** {URL_FORUM}\n📢 **Telegram:** {URL_TG_CHANNEL}",
-        color=discord.Color.blue()
+        color=discord.Color.blue(),
     )
     if isinstance(target, discord.Interaction):
         await target.response.send_message(embed=embed)
     else:
         await target.send(embed=embed, delete_after=60)
 
+
 @bot.tree.command(name="links", description="Показати соцмережі")
 async def slash_links(interaction: discord.Interaction):
     await send_social_links(interaction)
+
 
 @bot.command(name="посилання", aliases=["соцмережі", "links"])
 async def text_links(ctx):
@@ -1537,7 +1675,7 @@ async def on_member_ban(guild, user):
         guild,
         "🔨 Бан користувача",
         f"**Кого забанили:** {user.mention} (`{user}` | ID: `{user.id}`)\n**Хто забанив:** {executor_txt}\n**Причина:** {reason_txt}\n**Активність:** Автоматично обнулена",
-        discord.Color.dark_red()
+        discord.Color.dark_red(),
     )
 
     if executor and not executor.bot and not is_trusted_role_manager(guild, executor):
@@ -1557,7 +1695,7 @@ async def on_member_unban(guild, user):
         guild,
         "🕊️ Розбан користувача",
         f"**Кого розбанили:** {user.mention} (`{user}` | ID: `{user.id}`)\n**Хто розбанив:** {executor_txt}",
-        discord.Color.green()
+        discord.Color.green(),
     )
 
 
@@ -1573,14 +1711,14 @@ async def on_member_remove(member: discord.Member):
             guild,
             "👢 Кік з сервера",
             f"**Кого кікнули:** {member.mention} (`{member}` | ID: `{member.id}`)\n**Хто кікнув:** {kick_entry.user.mention} (`{kick_entry.user}`)\n**Причина:** {reason_txt}",
-            discord.Color.orange()
+            discord.Color.orange(),
         )
     else:
         await send_log(
             guild,
             "🚪 Вихід з сервера",
             f"**Гравець:** {member.mention} (`{member}` | ID: `{member.id}`)\n**Примітка:** Ролі скинуто (при повторному вході видається тільки роль `Гравець ELITE RP`).",
-            discord.Color.light_grey()
+            discord.Color.light_grey(),
         )
 
 
@@ -1596,7 +1734,7 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
         before.guild,
         "📝 Редагування повідомлення",
         f"**Автор:** {before.author.mention} (`{before.author}`)\n**Канал:** {before.channel.mention}\n**Було:** {old_txt}\n**Стало:** {new_txt}",
-        discord.Color.gold()
+        discord.Color.gold(),
     )
 
 
@@ -1613,7 +1751,7 @@ async def on_bulk_message_delete(messages):
         first.guild,
         "🧹 Масове видалення повідомлень",
         f"**Канал:** {first.channel.mention}\n**Кількість видалених:** `{len(messages)}`\n**Хто очистив:** {executor_txt}",
-        discord.Color.orange()
+        discord.Color.orange(),
     )
 
 
@@ -1626,7 +1764,7 @@ async def on_guild_channel_create(channel):
         guild,
         "📁 Створення каналу",
         f"**Канал:** {channel.mention} (`{channel.name}`)\n**Тип:** `{channel.type}`\n**Хто створив:** {executor_txt}",
-        discord.Color.green()
+        discord.Color.green(),
     )
 
 
@@ -1650,7 +1788,7 @@ async def on_guild_channel_update(before, after):
             guild,
             "🛠️ Зміна каналу",
             f"**Канал:** {after.mention} (`{after.name}`)\n**Хто змінив:** {executor_txt}\n" + "\n".join(changes),
-            discord.Color.blue()
+            discord.Color.blue(),
         )
 
 
@@ -1665,7 +1803,7 @@ async def on_guild_channel_delete(channel):
         guild,
         "🗑️ Видалення каналу",
         f"**Назва каналу:** `{channel.name}` (ID: `{channel.id}`)\n**Тип:** `{channel.type}`\n**Хто видалив:** {executor_txt}",
-        discord.Color.red()
+        discord.Color.red(),
     )
 
     if executor and not executor.bot and not is_trusted_role_manager(guild, executor):
@@ -1688,7 +1826,7 @@ async def on_guild_role_delete(role):
         guild,
         "❌ Видалення ролі",
         f"**Назва ролі:** `{role.name}` (ID: `{role.id}`)\n**Хто видалив:** {executor_txt}",
-        discord.Color.red()
+        discord.Color.red(),
     )
 
     if executor and not executor.bot and not is_trusted_role_manager(guild, executor):
@@ -1711,7 +1849,7 @@ async def on_invite_create(invite: discord.Invite):
         invite.guild,
         "🔗 Створення запрошення",
         f"**Хто створив:** {inviter_txt}\n**Канал:** {ch_txt}\n**Код:** `{invite.code}`\n**Макс. використань:** `{max_uses}`",
-        discord.Color.blue()
+        discord.Color.blue(),
     )
 
 
@@ -1725,7 +1863,7 @@ async def on_invite_delete(invite: discord.Invite):
         invite.guild,
         "🔗 Видалення запрошення",
         f"**Код:** `{invite.code}`\n**Хто видалив:** {executor_txt}",
-        discord.Color.orange()
+        discord.Color.orange(),
     )
 
 
@@ -1748,7 +1886,7 @@ async def on_guild_update(before: discord.Guild, after: discord.Guild):
             after,
             "🏛️ Зміна налаштувань сервера",
             f"**Хто змінив:** {executor_txt}\n" + "\n".join(changes),
-            discord.Color.gold()
+            discord.Color.gold(),
         )
 
 
@@ -1763,13 +1901,20 @@ async def slash_help(interaction: discord.Interaction):
     embed.add_field(name="`!lock` / `!unlock` / `!rename` / `!limit` / `!vkick`", value="Керування приватним войсом", inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
+
 @bot.tree.command(name="clear", description="Очистити чат")
 @app_commands.checks.has_permissions(manage_messages=True)
 async def slash_clear(interaction: discord.Interaction, amount: int = 5):
     await interaction.response.defer(ephemeral=True)
     deleted = await interaction.channel.purge(limit=amount)
     await interaction.followup.send(f"🧹 Видалено {len(deleted)} повідомлень!", ephemeral=True)
-    await send_log(interaction.guild, "Очищення чату", f"Адміністратор {interaction.user.mention} видалив {len(deleted)} повідомлень у {interaction.channel.mention}.", discord.Color.orange())
+    await send_log(
+        interaction.guild,
+        "Очищення чату",
+        f"Адміністратор {interaction.user.mention} видалив {len(deleted)} повідомлень у {interaction.channel.mention}.",
+        discord.Color.orange(),
+    )
+
 
 @bot.tree.command(name="mute", description="Мут на 10 хвилин")
 @app_commands.checks.has_permissions(moderate_members=True)
@@ -1777,9 +1922,15 @@ async def slash_mute(interaction: discord.Interaction, member: discord.Member, r
     try:
         await member.timeout(timedelta(minutes=10), reason=reason)
         await interaction.response.send_message(f"🔇 {member.mention} в муті.", ephemeral=True)
-        await send_log(interaction.guild, "Мут гравця", f"Модератор {interaction.user.mention} видав мут {member.mention}. Причина: {reason}", discord.Color.red())
+        await send_log(
+            interaction.guild,
+            "Мут гравця",
+            f"Модератор {interaction.user.mention} видав мут {member.mention}. Причина: {reason}",
+            discord.Color.red(),
+        )
     except Exception as e:
         await interaction.response.send_message(f"❌ Помилка: {e}", ephemeral=True)
+
 
 @bot.tree.command(name="unmute", description="Зняти мут")
 @app_commands.checks.has_permissions(moderate_members=True)
@@ -1787,9 +1938,15 @@ async def slash_unmute(interaction: discord.Interaction, member: discord.Member)
     try:
         await member.timeout(None)
         await interaction.response.send_message(f"🔊 З {member.mention} знято мут.", ephemeral=True)
-        await send_log(interaction.guild, "Зняття муту", f"Модератор {interaction.user.mention} зняв мут з {member.mention}.", discord.Color.green())
+        await send_log(
+            interaction.guild,
+            "Зняття муту",
+            f"Модератор {interaction.user.mention} зняв мут з {member.mention}.",
+            discord.Color.green(),
+        )
     except Exception as e:
         await interaction.response.send_message(f"❌ Помилка: {e}", ephemeral=True)
+
 
 @bot.tree.command(name="kick", description="Вигнати гравця")
 @app_commands.checks.has_permissions(kick_members=True)
@@ -1797,9 +1954,15 @@ async def slash_kick(interaction: discord.Interaction, member: discord.Member, r
     try:
         await member.kick(reason=reason)
         await interaction.response.send_message(f"👢 {member.mention} вигнано.", ephemeral=True)
-        await send_log(interaction.guild, "Кік гравця", f"Модератор {interaction.user.mention} вигнав {member.mention}. Причина: {reason}", discord.Color.orange())
+        await send_log(
+            interaction.guild,
+            "Кік гравця",
+            f"Модератор {interaction.user.mention} вигнав {member.mention}. Причина: {reason}",
+            discord.Color.orange(),
+        )
     except Exception as e:
         await interaction.response.send_message(f"❌ Помилка: {e}", ephemeral=True)
+
 
 @bot.tree.command(name="ban", description="Забанити гравця")
 @app_commands.checks.has_permissions(ban_members=True)
@@ -1807,64 +1970,27 @@ async def slash_ban(interaction: discord.Interaction, member: discord.Member, re
     try:
         await member.ban(reason=reason)
         await interaction.response.send_message(f"🔨 {member.mention} забанений.", ephemeral=True)
-        await send_log(interaction.guild, "Бан гравця", f"Адміністратор {interaction.user.mention} забанив {member.mention}. Причина: {reason}", discord.Color.dark_red())
+        await send_log(
+            interaction.guild,
+            "Бан гравця",
+            f"Адміністратор {interaction.user.mention} забанив {member.mention}. Причина: {reason}",
+            discord.Color.dark_red(),
+        )
     except Exception as e:
         await interaction.response.send_message(f"❌ Помилка: {e}", ephemeral=True)
 
 
 @bot.event
 async def on_error(event_method: str, *args, **kwargs):
-    print(f"[on_error] Помилка у події {event_method}:", file=sys.stderr)
+    print(f"[on_error] Помилка у події {event_method}:", file=sys.stderr, flush=True)
     import traceback
     traceback.print_exc()
-
-
-import aiohttp as _aiohttp
-
-_orig_client_session_init = _aiohttp.ClientSession.__init__
-
-def _patched_client_session_init(self, *args, **kwargs):
-    headers = dict(kwargs.get("headers") or {})
-    headers.setdefault(
-        "User-Agent",
-        "DiscordBot (https://discord.com, v2.4) Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    )
-    kwargs["headers"] = headers
-    _orig_client_session_init(self, *args, **kwargs)
-
-_aiohttp.ClientSession.__init__ = _patched_client_session_init
-
-
-def _reset_bot_http_session(target_bot: commands.Bot):
-    http_client = getattr(target_bot, "http", None)
-    if http_client is None:
-        return
-    try:
-        sess = getattr(http_client, "_HTTPClient__session", None)
-        if sess is not None and not sess.closed:
-            loop = asyncio.get_running_loop()
-            loop.create_task(sess.close())
-    except Exception:
-        pass
-    try:
-        if hasattr(http_client, "_HTTPClient__session"):
-            delattr(http_client, "_HTTPClient__session")
-    except Exception:
-        pass
-    try:
-        http_client.connector = None
-    except Exception:
-        pass
-    try:
-        target_bot._closed = False
-    except Exception:
-        pass
 
 
 async def main():
     token = os.getenv("DISCORD_TOKEN", "").strip()
     if not token:
-        print("❌ Помилка: Не знайдено або порожня змінна середовища DISCORD_TOKEN!", file=sys.stderr)
+        print("❌ Помилка: Не знайдено або порожня змінна середовища DISCORD_TOKEN!", file=sys.stderr, flush=True)
         sys.exit(1)
 
     retry_delay = 5
@@ -1873,36 +1999,28 @@ async def main():
             await bot.start(token, reconnect=True)
             break
         except discord.LoginFailure:
-            print("❌ Помилка авторизації Discord: невірний DISCORD_TOKEN!", file=sys.stderr)
+            print("❌ Помилка авторизації Discord: невірний DISCORD_TOKEN!", file=sys.stderr, flush=True)
             sys.exit(1)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            err_msg = str(exc)
-            _reset_bot_http_session(bot)
-            if "cloudflare" in err_msg.lower() or "challenge-platform" in err_msg.lower() or "<!doctype html" in err_msg.lower() or "<html" in err_msg.lower():
-                print(
-                    f"⚠️ Отримано HTML/Cloudflare-відповідь замість JSON під час з'єднання ({type(exc).__name__}). "
-                    f"Повторна спроба через {retry_delay} сек...",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"⚠️ Помилка з'єднання/роботи бота ({type(exc).__name__}: {exc}). "
-                    f"Повторна спроба через {retry_delay} сек...",
-                    file=sys.stderr,
-                )
+            print(
+                f"⚠️ Помилка з'єднання/роботи бота ({type(exc).__name__}: {exc}). "
+                f"Повторна спроба через {retry_delay} сек...",
+                file=sys.stderr,
+                flush=True,
+            )
             await asyncio.sleep(retry_delay)
             retry_delay = min(retry_delay * 2, 60)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
     except Exception as exc:
-        print(f"❌ Критична помилка процесу бота: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"❌ Критична помилка процесу бота: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         import traceback
         traceback.print_exc()
         sys.exit(1)
