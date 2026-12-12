@@ -16,6 +16,13 @@ from discord import app_commands
 # --- ВЕБ-СЕРВЕР ДЛЯ RENDER ---
 def run_server():
     class SimpleHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
@@ -1828,6 +1835,32 @@ def _patched_client_session_init(self, *args, **kwargs):
 _aiohttp.ClientSession.__init__ = _patched_client_session_init
 
 
+def _reset_bot_http_session(target_bot: commands.Bot):
+    http_client = getattr(target_bot, "http", None)
+    if http_client is None:
+        return
+    try:
+        sess = getattr(http_client, "_HTTPClient__session", None)
+        if sess is not None and not sess.closed:
+            loop = asyncio.get_running_loop()
+            loop.create_task(sess.close())
+    except Exception:
+        pass
+    try:
+        if hasattr(http_client, "_HTTPClient__session"):
+            delattr(http_client, "_HTTPClient__session")
+    except Exception:
+        pass
+    try:
+        http_client.connector = None
+    except Exception:
+        pass
+    try:
+        target_bot._closed = False
+    except Exception:
+        pass
+
+
 async def main():
     token = os.getenv("DISCORD_TOKEN", "").strip()
     if not token:
@@ -1837,8 +1870,7 @@ async def main():
     retry_delay = 5
     while True:
         try:
-            async with bot:
-                await bot.start(token)
+            await bot.start(token, reconnect=True)
             break
         except discord.LoginFailure:
             print("❌ Помилка авторизації Discord: невірний DISCORD_TOKEN!", file=sys.stderr)
@@ -1847,6 +1879,7 @@ async def main():
             raise
         except Exception as exc:
             err_msg = str(exc)
+            _reset_bot_http_session(bot)
             if "cloudflare" in err_msg.lower() or "challenge-platform" in err_msg.lower() or "<!doctype html" in err_msg.lower() or "<html" in err_msg.lower():
                 print(
                     f"⚠️ Отримано HTML/Cloudflare-відповідь замість JSON під час з'єднання ({type(exc).__name__}). "
