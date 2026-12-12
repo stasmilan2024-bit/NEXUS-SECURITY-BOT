@@ -1,4 +1,4 @@
-import os
+mport os
 import sys
 import re
 import json
@@ -21,7 +21,8 @@ def run_server():
             self.end_headers()
             self.wfile.write(b"Bot is alive!")
     
-    server = HTTPServer(('0.0.0.0', 10000), SimpleHandler)
+    port = int(os.getenv('PORT', '10000'))
+    server = HTTPServer(('0.0.0.0', port), SimpleHandler)
     server.serve_forever()
 
 threading.Thread(target=run_server, daemon=True).start()
@@ -1130,21 +1131,27 @@ async def before_weekly_loop():
 async def on_ready():
     print(f'Бот увійшов як {bot.user} і працює успішно!')
     await bot.change_presence(activity=None)
-    # Примусово очищаємо біографію (About Me / Description) профілю бота в Discord
+    # Безпечне оновлення опису/біографії (якщо Cloudflare повертає 403/HTML — не валимо роботу бота)
     try:
-        await bot.http.request(
-            discord.http.Route("PATCH", "/applications/@me"),
-            json={"description": ""}
+        await asyncio.wait_for(
+            bot.http.request(
+                discord.http.Route("PATCH", "/applications/@me"),
+                json={"description": ""}
+            ),
+            timeout=10.0,
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️ Пропущено оновлення /applications/@me: {type(e).__name__}: {e}", file=sys.stderr)
     try:
-        await bot.http.request(
-            discord.http.Route("PATCH", "/users/@me"),
-            json={"bio": ""}
+        await asyncio.wait_for(
+            bot.http.request(
+                discord.http.Route("PATCH", "/users/@me"),
+                json={"bio": ""}
+            ),
+            timeout=10.0,
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️ Пропущено оновлення /users/@me: {type(e).__name__}: {e}", file=sys.stderr)
     await restore_data_from_discord()
     bot.add_view(TicketPanelView())
     bot.add_view(AdminReplyView())
@@ -1805,23 +1812,64 @@ async def on_error(event_method: str, *args, **kwargs):
     traceback.print_exc()
 
 
+import aiohttp as _aiohttp
+
+_orig_client_session_init = _aiohttp.ClientSession.__init__
+
+def _patched_client_session_init(self, *args, **kwargs):
+    headers = dict(kwargs.get("headers") or {})
+    headers.setdefault(
+        "User-Agent",
+        "DiscordBot (https://discord.com, v2.4) Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    )
+    kwargs["headers"] = headers
+    _orig_client_session_init(self, *args, **kwargs)
+
+_aiohttp.ClientSession.__init__ = _patched_client_session_init
+
+
 async def main():
     token = os.getenv("DISCORD_TOKEN", "").strip()
     if not token:
         print("❌ Помилка: Не знайдено або порожня змінна середовища DISCORD_TOKEN!", file=sys.stderr)
         sys.exit(1)
-    async with bot:
-        await bot.start(token)
+
+    retry_delay = 5
+    while True:
+        try:
+            async with bot:
+                await bot.start(token)
+            break
+        except discord.LoginFailure:
+            print("❌ Помилка авторизації Discord: невірний DISCORD_TOKEN!", file=sys.stderr)
+            sys.exit(1)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_msg = str(exc)
+            if "cloudflare" in err_msg.lower() or "challenge-platform" in err_msg.lower() or "<!doctype html" in err_msg.lower() or "<html" in err_msg.lower():
+                print(
+                    f"⚠️ Отримано HTML/Cloudflare-відповідь замість JSON під час з'єднання ({type(exc).__name__}). "
+                    f"Повторна спроба через {retry_delay} сек...",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"⚠️ Помилка з'єднання/роботи бота ({type(exc).__name__}: {exc}). "
+                    f"Повторна спроба через {retry_delay} сек...",
+                    file=sys.stderr,
+                )
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 60)
 
 
 if __name__ == '__main__':
     try:
         asyncio.run(main())
-    except discord.LoginFailure:
-        print("❌ Помилка авторизації Discord: невірний DISCORD_TOKEN!", file=sys.stderr)
-        sys.exit(1)
+    except KeyboardInterrupt:
+        pass
     except Exception as exc:
-        print(f"❌ Критична помилка запуску бота: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"❌ Критична помилка процесу бота: {type(exc).__name__}: {exc}", file=sys.stderr)
         import traceback
         traceback.print_exc()
         sys.exit(1)
