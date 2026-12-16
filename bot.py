@@ -246,6 +246,37 @@ def is_trusted_role_manager(guild: discord.Guild, user: discord.User | discord.M
     return any(role.name.strip().lower() in TRUSTED_ROLE_NAMES for role in member.roles)
 
 
+PROTECTED_ROLE_IDS: set[int] = set()
+
+
+def is_protected_member(guild: discord.Guild, user: discord.User | discord.Member | None) -> bool:
+    if not guild or not user:
+        return False
+    if user.bot or is_trusted_role_manager(guild, user):
+        return True
+    member = user if isinstance(user, discord.Member) else guild.get_member(user.id)
+    if not member:
+        return False
+    p = member.guild_permissions
+    if (
+        p.administrator
+        or p.manage_guild
+        or p.manage_roles
+        or p.kick_members
+        or p.ban_members
+        or p.moderate_members
+        or p.manage_messages
+        or p.mention_everyone
+    ):
+        return True
+    if any(role.id in PROTECTED_ROLE_IDS for role in member.roles):
+        return True
+    me = guild.me
+    if me and member.top_role >= me.top_role:
+        return True
+    return False
+
+
 # --- ID КАНАЛІВ ТА НАЛАШТУВАННЯ ---
 WELCOME_CHANNEL_ID = 1566880572029018203
 STATS_CHANNEL_ID = 1568373943138787349
@@ -1286,9 +1317,7 @@ async def on_message(message):
 
     author_id = message.author.id
     now = datetime.now()
-    perms = message.author.guild_permissions
-    is_trusted = is_trusted_role_manager(message.guild, message.author)
-    is_admin_or_mod = is_trusted or perms.administrator or perms.manage_messages or perms.kick_members or perms.ban_members
+    is_admin_or_mod = is_protected_member(message.guild, message.author)
 
     if not is_admin_or_mod:
         content_lower = message.content.lower()
@@ -1382,7 +1411,7 @@ async def on_message(message):
 
     await bot.process_commands(message)
 
-    if not is_trusted:
+    if not is_admin_or_mod:
         message_history[author_id].append(now)
         message_history[author_id] = [t for t in message_history[author_id] if now - t < timedelta(seconds=4)]
 
